@@ -1,0 +1,39 @@
+name: "RemMap MCP OAuth Proxy Check & Audit"
+description: "Validate remmap-mcp-oauth-proxy config security posture or audit a remote MCP server for OAuth 2.1 & RFC 9728 compliance."
+branding:
+  icon: "shield"
+  color: "blue"
+inputs:
+  mode:
+    description: "Mode to run: 'check-config' or 'audit'"
+    required: false
+    default: "check-config"
+  config:
+    description: "Path to proxy config JSON (required when mode is 'check-config')"
+    required: false
+    default: ""
+  url:
+    description: "Target MCP server URL (required when mode is 'audit')"
+    required: false
+    default: ""
+  fail-on:
+    description: "Minimum severity to fail check-config (none, low, medium, high, critical)"
+    required: false
+    default: "high"
+  format:
+    description: "Output format: text or json"
+    required: false
+    default: "text"
+runs:
+  using: "composite"
+  steps:
+    - name: Run remmap-mcp-oauth-proxy
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/src
+      run: |
+        if [ "${{ inputs.mode }}" = "audit" ]; then
+          python3 -m remmap_mcp_oauth_proxy audit "${{ inputs.url }}" --format "${{ inputs.format }}"
+        else
+          python3 -m remmap_mcp_oauth_proxy check-config --config "${{ inputs.config }}" --fail-on "${{ inputs.fail-on }}" --format "${{ inputs.format }}"
+        fi

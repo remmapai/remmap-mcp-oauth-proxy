@@ -1,0 +1,37 @@
+[Unit]
+Description=RemMap MCP OAuth 2.1 Reverse Proxy
+Documentation=https://github.com/remmapai/remmap-mcp-oauth-proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=remmap
+Group=remmap
+ExecStart=/usr/local/bin/remmap-mcp-oauth-proxy serve --config /etc/remmap-mcp-oauth-proxy/config.json
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/remmap-mcp-oauth-proxy /var/log/remmap-mcp-oauth-proxy
+ReadOnlyPaths=/etc/remmap-mcp-oauth-proxy
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

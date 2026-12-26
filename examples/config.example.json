@@ -1,0 +1,71 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 8443,
+  "public_url": "https://mcp.example.com",
+  "mcp_path": "/mcp",
+  "upstream_url": "http://127.0.0.1:9000/mcp",
+  "allow_loopback_upstream": true,
+  "allow_private_upstream": false,
+  "upstream_timeout_seconds": 30.0,
+  "max_body_bytes": 1048576,
+  "mode": "local_as",
+  "db_path": "/var/lib/remmap-mcp-oauth-proxy/oauth.db",
+  "audit_log_path": "/var/log/remmap-mcp-oauth-proxy/audit.jsonl",
+  "require_resource_indicator": true,
+  "access_token_ttl_seconds": 900,
+  "refresh_token_ttl_seconds": 86400,
+  "auth_code_ttl_seconds": 120,
+  "auto_approve_consent": false,
+  "scopes_supported": [
+    "mcp:read",
+    "mcp:tools:list",
+    "mcp:tools:call",
+    "mcp:resources:list",
+    "mcp:resources:read",
+    "mcp:prompts:list",
+    "mcp:prompts:get",
+    "mcp:db:read",
+    "mcp:admin"
+  ],
+  "dcr": {
+    "enabled": true,
+    "require_initial_access_token": false,
+    "rate_limit_per_minute": 10,
+    "rate_limit_burst": 5,
+    "max_registered_clients": 100
+  },
+  "policy": {
+    "strict_mode": true,
+    "filter_list_responses": true,
+    "require_scopes_for_sse": ["mcp:read"],
+    "method_scopes": {
+      "initialize": ["mcp:read"],
+      "notifications/initialized": ["mcp:read"],
+      "ping": ["mcp:read"],
+      "tools/list": ["mcp:tools:list"],
+      "tools/call": ["mcp:tools:call"],
+      "resources/list": ["mcp:resources:list"],
+      "resources/read": ["mcp:resources:read"],
+      "prompts/list": ["mcp:prompts:list"],
+      "prompts/get": ["mcp:prompts:get"]
+    },
+    "tool_scopes": {
+      "query_database": ["mcp:db:read"],
+      "run_migration": ["mcp:admin"]
+    },
+    "default_tool_scopes": ["mcp:tools:call"],
+    "tool_deny_list": ["shell_exec", "eval_code"],
+    "resource_prefix_scopes": {
+      "file:///secrets/": ["mcp:admin"]
+    },
+    "prompt_scopes": {
+      "incident_triage": ["mcp:read"]
+    }
+  },
+  "rate_limit": {
+    "per_ip_per_minute": 120,
+    "per_ip_burst": 30,
+    "per_client_per_minute": 240,
+    "per_client_burst": 60
+  }
+}
