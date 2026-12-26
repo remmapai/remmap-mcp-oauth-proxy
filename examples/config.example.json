@@ -7,7 +7,11 @@
   "allow_loopback_upstream": true,
   "allow_private_upstream": false,
   "upstream_timeout_seconds": 30.0,
+  "request_timeout_seconds": 15.0,
+  "sse_max_duration_seconds": 300.0,
   "max_body_bytes": 1048576,
+  "enforce_origin_check": true,
+  "allowed_origins": ["https://mcp.example.com"],
   "mode": "local_as",
   "db_path": "/var/lib/remmap-mcp-oauth-proxy/oauth.db",
   "audit_log_path": "/var/log/remmap-mcp-oauth-proxy/audit.jsonl",
@@ -16,6 +20,8 @@
   "refresh_token_ttl_seconds": 86400,
   "auth_code_ttl_seconds": 120,
   "auto_approve_consent": false,
+  "allow_form_subject": false,
+  "enable_par": true,
   "scopes_supported": [
     "mcp:read",
     "mcp:tools:list",
@@ -37,6 +43,10 @@
   "policy": {
     "strict_mode": true,
     "filter_list_responses": true,
+    "max_batch_size": 50,
+    "reject_duplicate_json_keys": true,
+    "tool_poisoning_mode": "audit",
+    "tool_rug_pull_mode": "audit",
     "require_scopes_for_sse": ["mcp:read"],
     "method_scopes": {
       "initialize": ["mcp:read"],
@@ -55,6 +65,12 @@
     },
     "default_tool_scopes": ["mcp:tools:call"],
     "tool_deny_list": ["shell_exec", "eval_code"],
+    "tool_rate_limits": {
+      "run_migration": {
+        "per_minute": 5,
+        "burst": 2
+      }
+    },
     "resource_prefix_scopes": {
       "file:///secrets/": ["mcp:admin"]
     },

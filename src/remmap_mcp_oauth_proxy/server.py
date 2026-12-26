@@ -1,4 +1,4 @@
-"""HTTP server implementing OAuth 2.1 AS/RS + MCP Streamable HTTP reverse proxy."""
+"""HTTP server implementing OAuth 2.1 AS/RS + PAR + MCP Streamable HTTP reverse proxy."""
 
 from __future__ import annotations
 
@@ -11,20 +11,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
+from . import __version__
 from .audit_log import AuditLogger
 from .config import ProxyConfig
 from .jwt_verify import ExternalTokenVerifier
-from .policy import MCPPolicyEngine
+from .policy import MCPPolicyEngine, ToolSecurityAlert
 from .proxy import UpstreamProxy, UpstreamProxyError
 from .security import (
+    is_loopback_host,
     CONSENT_SECURITY_HEADERS,
     SECURITY_HEADERS,
     TokenBucketLimiter,
     build_www_authenticate,
     constant_time_eq,
-    normalize_resource_uri,
+    has_control_chars,
     sha256_hex,
     token_fingerprint,
+    validate_origin_header,
     validate_pkce_challenge,
     validate_redirect_uri,
     validate_resource_uri,
@@ -58,6 +61,12 @@ class MCPAuthProxyRuntime:
             cfg.rate_limit.per_client_burst,
         )
         self.dcr_limiter = TokenBucketLimiter(cfg.dcr.rate_limit_per_minute, cfg.dcr.rate_limit_burst)
+        self.tool_limiters: Dict[str, TokenBucketLimiter] = {}
+        for tname, tcfg in cfg.policy.tool_rate_limits.items():
+            if isinstance(tcfg, dict):
+                pm = float(tcfg.get("per_minute", 30.0))
+                burst = int(tcfg.get("burst", 5))
+                self.tool_limiters[tname] = TokenBucketLimiter(pm, burst)
 
     def close(self) -> None:
         if self.store is not None:
@@ -69,12 +78,22 @@ class _PayloadTooLarge(Exception):
     pass
 
 
+class _BadFraming(Exception):
+    pass
+
+
 class _MCPProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: "MCPAuthProxyServer"
 
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.request.settimeout(float(self.cfg.request_timeout_seconds))
+        except Exception:
+            pass
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        # Suppress default stderr access log; structured JSONL AuditLogger handles telemetry.
         return
 
     @property
@@ -129,14 +148,103 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
 
+    def _validate_request_framing(self, req_id: str, raw_path: str) -> bool:
+        """Reject HTTP request smuggling (CL+TE desync), duplicate CL/Auth headers, and path traversal."""
+        if ".." in raw_path or "\x00" in raw_path or "\\" in raw_path:
+            self.rt.audit.log(
+                "http_framing_rejected",
+                outcome="deny",
+                request_id=req_id,
+                client_ip=self._client_ip(),
+                method=self.command,
+                path=raw_path[:128],
+                reason="path_traversal_or_control_chars",
+            )
+            self._send_json(400, {"error": "invalid_request", "error_description": "Malformed request path"})
+            return False
+
+        cl_all = self.headers.get_all("Content-Length") or []
+        te_all = self.headers.get_all("Transfer-Encoding") or []
+        if cl_all and te_all:
+            self.rt.audit.log(
+                "http_framing_rejected",
+                outcome="deny",
+                request_id=req_id,
+                client_ip=self._client_ip(),
+                method=self.command,
+                path=raw_path[:128],
+                reason="cl_te_smuggling_desync",
+            )
+            self._send_json(
+                400,
+                {
+                    "error": "invalid_request",
+                    "error_description": "Ambiguous request framing: both Content-Length and Transfer-Encoding present",
+                },
+            )
+            return False
+
+        if len(cl_all) > 1:
+            self.rt.audit.log(
+                "http_framing_rejected",
+                outcome="deny",
+                request_id=req_id,
+                client_ip=self._client_ip(),
+                method=self.command,
+                path=raw_path[:128],
+                reason="duplicate_content_length",
+            )
+            self._send_json(400, {"error": "invalid_request", "error_description": "Duplicate Content-Length headers"})
+            return False
+
+        auth_all = self.headers.get_all("Authorization") or []
+        if len(auth_all) > 1:
+            self.rt.audit.log(
+                "http_framing_rejected",
+                outcome="deny",
+                request_id=req_id,
+                client_ip=self._client_ip(),
+                method=self.command,
+                path=raw_path[:128],
+                reason="duplicate_authorization_header",
+            )
+            self._send_json(400, {"error": "invalid_request", "error_description": "Multiple Authorization headers are forbidden"})
+            return False
+
+        return True
+
+    def _check_origin(self, req_id: str, path: str) -> bool:
+        """Enforce MCP Origin header validation to block browser DNS-rebinding attacks."""
+        if not self.cfg.enforce_origin_check:
+            return True
+        origin = self.headers.get("Origin")
+        ok, reason = validate_origin_header(
+            origin,
+            allowed_origins=self.cfg.allowed_origins,
+            public_url=self.cfg.public_url,
+        )
+        if not ok:
+            self.rt.audit.log(
+                "origin_rejected",
+                outcome="deny",
+                request_id=req_id,
+                client_ip=self._client_ip(),
+                method=self.command,
+                path=path,
+                reason=reason,
+            )
+            self._send_json(403, {"error": "forbidden_origin", "error_description": reason})
+            return False
+        return True
+
     def _read_body_bounded(self) -> bytes:
         max_b = self.cfg.max_body_bytes
         cl_hdr = self.headers.get("Content-Length")
         if cl_hdr is not None:
             try:
-                length = int(cl_hdr)
+                length = int(cl_hdr.strip())
             except ValueError:
-                raise _PayloadTooLarge("Invalid Content-Length")
+                raise _BadFraming("Invalid Content-Length")
             if length < 0 or length > max_b:
                 raise _PayloadTooLarge(f"Content-Length {length} exceeds limit {max_b}")
             if length == 0:
@@ -148,7 +256,6 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
 
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
-            # Read bounded chunked body
             chunks: List[bytes] = []
             total = 0
             while True:
@@ -159,7 +266,9 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
                 try:
                     chunk_size = int(size_str, 16)
                 except ValueError:
-                    break
+                    raise _BadFraming("Malformed chunk size")
+                if chunk_size < 0:
+                    raise _BadFraming("Negative chunk size")
                 if chunk_size == 0:
                     self.rfile.readline(64)
                     break
@@ -216,6 +325,29 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _log_tool_alerts(
+        self,
+        alerts: List[ToolSecurityAlert],
+        *,
+        req_id: str,
+        client_id: str,
+        subject: str,
+        token_id: str,
+    ) -> None:
+        for alert in alerts:
+            self.rt.audit.log(
+                f"{alert.kind}_detected",
+                outcome="deny" if alert.blocked else "warn",
+                request_id=req_id,
+                client_ip=self._client_ip(),
+                client_id=client_id,
+                subject=subject,
+                token_id=token_id,
+                tool_name=alert.tool_name,
+                reason=alert.detail,
+                extra={"blocked": alert.blocked},
+            )
+
     # ---- Routing ----
 
     def do_GET(self) -> None:  # noqa: N802
@@ -235,8 +367,11 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         path = parsed.path
 
+        if not self._validate_request_framing(req_id, path):
+            return
+
         if path == "/healthz" and self.command in ("GET", "HEAD"):
-            self._send_json(200, {"status": "ok", "mode": self.cfg.mode, "version": "0.1.0"})
+            self._send_json(200, {"status": "ok", "mode": self.cfg.mode, "version": __version__})
             return
 
         # RFC 9728 Protected Resource Metadata (root and per-path)
@@ -258,20 +393,35 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
         # OAuth 2.1 Local AS endpoints
         if self.cfg.mode == "local_as":
             if path == "/oauth/register" and self.command == "POST":
+                if not self._check_origin(req_id, path):
+                    return
                 self._handle_dcr(req_id)
                 return
+            if path == "/oauth/par" and self.command == "POST":
+                if not self._check_origin(req_id, path):
+                    return
+                self._handle_par(req_id)
+                return
             if path == "/oauth/authorize" and self.command in ("GET", "POST"):
+                if self.command == "POST" and not self._check_origin(req_id, path):
+                    return
                 self._handle_authorize(req_id, parsed.query)
                 return
             if path == "/oauth/token" and self.command == "POST":
+                if not self._check_origin(req_id, path):
+                    return
                 self._handle_token(req_id)
                 return
             if path == "/oauth/revoke" and self.command == "POST":
+                if not self._check_origin(req_id, path):
+                    return
                 self._handle_revoke(req_id)
                 return
 
         # MCP Streamable HTTP endpoint
         if path == self.cfg.mcp_path and self.command in ("POST", "GET", "DELETE"):
+            if not self._check_origin(req_id, path):
+                return
             self._handle_mcp(req_id, parsed.query)
             return
 
@@ -285,7 +435,6 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
             if self.cfg.mode == "local_as"
             else list(self.cfg.external_idp.authorization_servers)
         )
-        # Support per-path resource metadata (RFC 9728 §3.1)
         resource_uri = self.cfg.resource_id
         if path.startswith("/.well-known/oauth-protected-resource/"):
             sub = path[len("/.well-known/oauth-protected-resource"):]
@@ -316,6 +465,8 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
         }
         if self.cfg.dcr.enabled:
             payload["registration_endpoint"] = f"{pub}/oauth/register"
+        if self.cfg.enable_par:
+            payload["pushed_authorization_request_endpoint"] = f"{pub}/oauth/par"
         self._send_json(200, payload)
 
     # ---- RFC 7591 Dynamic Client Registration ----
@@ -378,6 +529,9 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
         except _PayloadTooLarge:
             self._send_json(413, {"error": "payload_too_large"})
             return
+        except _BadFraming as exc:
+            self._send_json(400, {"error": "invalid_request", "error_description": str(exc)})
+            return
 
         try:
             body = json.loads(raw.decode("utf-8"))
@@ -434,7 +588,8 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
         else:
             allowed_scopes = list(self.cfg.scopes_supported)
 
-        client_name = str(body.get("client_name") or "mcp-client")
+        raw_name = str(body.get("client_name") or "mcp-client")
+        client_name = "".join(ch for ch in raw_name if not has_control_chars(ch)).strip()[:128] or "mcp-client"
         rec, secret = self.rt.store.register_dcr_client(
             client_name=client_name,
             redirect_uris=redirect_uris,
@@ -464,6 +619,95 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
             resp_data["client_secret_expires_at"] = 0
         self._send_json(201, resp_data)
 
+    # ---- RFC 9126 Pushed Authorization Requests (PAR) ----
+
+    def _handle_par(self, req_id: str) -> None:
+        assert self.rt.store is not None
+        if not self.cfg.enable_par:
+            self._send_json(404, {"error": "not_found"})
+            return
+        if not self._check_ip_rate_limit(req_id, "/oauth/par"):
+            return
+        try:
+            raw = self._read_body_bounded()
+        except _PayloadTooLarge:
+            self._send_json(413, {"error": "payload_too_large"})
+            return
+        except _BadFraming as exc:
+            self._send_json(400, {"error": "invalid_request", "error_description": str(exc)})
+            return
+
+        form = {k: v[0] for k, v in parse_qs(raw.decode("utf-8", errors="replace")).items() if v}
+        basic_cid, basic_secret = self._extract_basic_client()
+        form_cid = form.get("client_id", "")
+        if basic_cid and form_cid and not constant_time_eq(basic_cid, form_cid):
+            self._send_json(400, {"error": "invalid_request", "error_description": "Conflicting client_id in Basic auth and body"})
+            return
+        client_id = basic_cid or form_cid
+        client_secret = basic_secret or form.get("client_secret")
+
+        client = self.rt.store.get_client(client_id) if client_id else None
+        if not client or not self.rt.store.verify_client_secret(client, client_secret):
+            self._send_json(401, {"error": "invalid_client", "error_description": "Client authentication failed"})
+            return
+
+        redirect_uri = form.get("redirect_uri", "")
+        if not redirect_uri or not any(constant_time_eq(redirect_uri, u) for u in client.redirect_uris):
+            self._send_json(400, {"error": "invalid_request", "error_description": "redirect_uri not registered"})
+            return
+        if form.get("response_type") != "code":
+            self._send_json(400, {"error": "unsupported_response_type", "error_description": "Only response_type=code supported"})
+            return
+        ok_pkce, pkce_err = validate_pkce_challenge(form.get("code_challenge"), form.get("code_challenge_method"))
+        if not ok_pkce:
+            self._send_json(400, {"error": "invalid_request", "error_description": pkce_err})
+            return
+
+        resource_raw = form.get("resource", "")
+        if resource_raw:
+            ok_res, res_err, norm_res = validate_resource_uri(resource_raw, allow_http_loopback=True)
+            if not ok_res or not constant_time_eq(norm_res, self.cfg.resource_id):
+                self._send_json(400, {"error": "invalid_target", "error_description": res_err or "resource mismatch"})
+                return
+            bound_resource = norm_res
+        elif self.cfg.require_resource_indicator:
+            self._send_json(400, {"error": "invalid_target", "error_description": "Missing mandatory resource parameter"})
+            return
+        else:
+            bound_resource = self.cfg.resource_id
+
+        scope_str = form.get("scope", "")
+        req_scopes = [s for s in scope_str.split() if s] if scope_str else list(client.allowed_scopes)
+        allowed_set = set(client.allowed_scopes or self.cfg.scopes_supported) & set(self.cfg.scopes_supported)
+        bad_scopes = [s for s in req_scopes if s not in allowed_set]
+        if bad_scopes:
+            self._send_json(400, {"error": "invalid_scope", "error_description": f"Unauthorized scope(s): {' '.join(bad_scopes)}"})
+            return
+
+        par_ttl = 60
+        request_uri = self.rt.store.create_par_request(
+            client.client_id,
+            {
+                "redirect_uri": redirect_uri,
+                "response_type": "code",
+                "code_challenge": form.get("code_challenge"),
+                "code_challenge_method": "S256",
+                "resource": bound_resource,
+                "scopes": req_scopes,
+                "state": form.get("state"),
+            },
+            ttl_seconds=par_ttl,
+        )
+        self.rt.audit.log(
+            "par_created",
+            outcome="allow",
+            request_id=req_id,
+            client_ip=self._client_ip(),
+            client_id=client.client_id,
+            scopes=req_scopes,
+        )
+        self._send_json(201, {"request_uri": request_uri, "expires_in": par_ttl})
+
     # ---- OAuth 2.1 Authorization Endpoint ----
 
     def _build_redirect_with_params(self, redirect_uri: str, params: Dict[str, str]) -> str:
@@ -488,6 +732,9 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
                 raw = self._read_body_bounded()
             except _PayloadTooLarge:
                 self._send_json(413, {"error": "payload_too_large"})
+                return
+            except _BadFraming as exc:
+                self._send_json(400, {"error": "invalid_request", "error_description": str(exc)})
                 return
             form = {k: v[0] for k, v in parse_qs(raw.decode("utf-8", errors="replace")).items() if v}
             csrf = form.get("csrf_token", "")
@@ -539,7 +786,17 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
                 self._send_redirect(self._build_redirect_with_params(redirect_uri, err_params))
                 return
 
-            subject = (form.get("subject") or self.cfg.default_subject).strip()[:128]
+            # Never trust attacker-supplied 'subject' form field on non-loopback hosts or when explicitly disabled
+            allow_sub = (
+                self.cfg.allow_form_subject
+                if self.cfg.allow_form_subject is not None
+                else is_loopback_host(urlsplit(self.cfg.public_url).hostname)
+            )
+            if allow_sub and form.get("subject"):
+                subject = form["subject"].strip()[:128]
+            else:
+                subject = self.cfg.default_subject
+
             code = self.rt.store.create_auth_code(
                 client_id=payload["client_id"],
                 subject=subject,
@@ -568,13 +825,6 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
         # GET /oauth/authorize
         qs = {k: v[0] for k, v in parse_qs(query_str).items() if v}
         client_id = qs.get("client_id", "")
-        redirect_uri = qs.get("redirect_uri", "")
-        response_type = qs.get("response_type", "")
-        state = qs.get("state")
-        scope_str = qs.get("scope", "")
-        resource_raw = qs.get("resource", "")
-        code_challenge = qs.get("code_challenge")
-        code_challenge_method = qs.get("code_challenge_method")
 
         # NEVER redirect before client_id and redirect_uri are verified!
         client = self.rt.store.get_client(client_id) if client_id else None
@@ -582,66 +832,90 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid_client", "error_description": "Unknown client_id"})
             return
 
-        if not redirect_uri or not any(constant_time_eq(redirect_uri, u) for u in client.redirect_uris):
-            self.rt.audit.log(
-                "authorize_request",
-                outcome="deny",
-                request_id=req_id,
-                client_ip=self._client_ip(),
-                client_id=client_id,
-                reason="unregistered_redirect_uri",
-            )
-            self._send_json(
-                400,
-                {"error": "invalid_request", "error_description": "redirect_uri does not match registered URIs"},
-            )
-            return
-
-        def _redirect_err(err: str, desc: str) -> None:
-            self.rt.audit.log(
-                "authorize_request",
-                outcome="deny",
-                request_id=req_id,
-                client_ip=self._client_ip(),
-                client_id=client_id,
-                reason=f"{err}:{desc}",
-            )
-            params = {"error": err, "error_description": desc}
-            if state:
-                params["state"] = state
-            self._send_redirect(self._build_redirect_with_params(redirect_uri, params))
-
-        if response_type != "code":
-            _redirect_err("unsupported_response_type", "Only response_type=code is supported (OAuth 2.1)")
-            return
-
-        ok_pkce, pkce_err = validate_pkce_challenge(code_challenge, code_challenge_method)
-        if not ok_pkce:
-            _redirect_err("invalid_request", pkce_err)
-            return
-
-        # RFC 8707 resource validation
-        if resource_raw:
-            ok_res, res_err, norm_res = validate_resource_uri(resource_raw, allow_http_loopback=True)
-            if not ok_res:
-                _redirect_err("invalid_target", res_err)
+        # Support RFC 9126 PAR request_uri
+        request_uri = qs.get("request_uri")
+        if request_uri:
+            if not self.cfg.enable_par:
+                self._send_json(400, {"error": "request_uri_not_supported"})
                 return
-            if not constant_time_eq(norm_res, self.cfg.resource_id):
-                _redirect_err("invalid_target", "Requested resource does not match this MCP server")
+            par_payload = self.rt.store.consume_par_request(request_uri, client.client_id)
+            if not par_payload:
+                self._send_json(400, {"error": "invalid_request_uri", "error_description": "Invalid, expired, or already used request_uri"})
                 return
-            bound_resource = norm_res
-        elif self.cfg.require_resource_indicator:
-            _redirect_err("invalid_target", "Missing mandatory RFC 8707 resource parameter")
-            return
+            redirect_uri = par_payload["redirect_uri"]
+            response_type = par_payload["response_type"]
+            state = par_payload.get("state")
+            bound_resource = par_payload["resource"]
+            req_scopes = list(par_payload["scopes"])
+            code_challenge = par_payload["code_challenge"]
         else:
-            bound_resource = self.cfg.resource_id
+            redirect_uri = qs.get("redirect_uri", "")
+            response_type = qs.get("response_type", "")
+            state = qs.get("state")
+            scope_str = qs.get("scope", "")
+            resource_raw = qs.get("resource", "")
+            code_challenge = qs.get("code_challenge")
+            code_challenge_method = qs.get("code_challenge_method")
 
-        req_scopes = [s for s in scope_str.split() if s] if scope_str else list(client.allowed_scopes)
-        allowed_set = set(client.allowed_scopes or self.cfg.scopes_supported) & set(self.cfg.scopes_supported)
-        bad_scopes = [s for s in req_scopes if s not in allowed_set]
-        if bad_scopes:
-            _redirect_err("invalid_scope", f"Unauthorized or unknown scope(s): {' '.join(bad_scopes)}")
-            return
+            if not redirect_uri or not any(constant_time_eq(redirect_uri, u) for u in client.redirect_uris):
+                self.rt.audit.log(
+                    "authorize_request",
+                    outcome="deny",
+                    request_id=req_id,
+                    client_ip=self._client_ip(),
+                    client_id=client_id,
+                    reason="unregistered_redirect_uri",
+                )
+                self._send_json(
+                    400,
+                    {"error": "invalid_request", "error_description": "redirect_uri does not match registered URIs"},
+                )
+                return
+
+            def _redirect_err(err: str, desc: str) -> None:
+                self.rt.audit.log(
+                    "authorize_request",
+                    outcome="deny",
+                    request_id=req_id,
+                    client_ip=self._client_ip(),
+                    client_id=client_id,
+                    reason=f"{err}:{desc}",
+                )
+                params = {"error": err, "error_description": desc}
+                if state:
+                    params["state"] = state
+                self._send_redirect(self._build_redirect_with_params(redirect_uri, params))
+
+            if response_type != "code":
+                _redirect_err("unsupported_response_type", "Only response_type=code is supported (OAuth 2.1)")
+                return
+
+            ok_pkce, pkce_err = validate_pkce_challenge(code_challenge, code_challenge_method)
+            if not ok_pkce:
+                _redirect_err("invalid_request", pkce_err)
+                return
+
+            if resource_raw:
+                ok_res, res_err, norm_res = validate_resource_uri(resource_raw, allow_http_loopback=True)
+                if not ok_res:
+                    _redirect_err("invalid_target", res_err)
+                    return
+                if not constant_time_eq(norm_res, self.cfg.resource_id):
+                    _redirect_err("invalid_target", "Requested resource does not match this MCP server")
+                    return
+                bound_resource = norm_res
+            elif self.cfg.require_resource_indicator:
+                _redirect_err("invalid_target", "Missing mandatory RFC 8707 resource parameter")
+                return
+            else:
+                bound_resource = self.cfg.resource_id
+
+            req_scopes = [s for s in scope_str.split() if s] if scope_str else list(client.allowed_scopes)
+            allowed_set = set(client.allowed_scopes or self.cfg.scopes_supported) & set(self.cfg.scopes_supported)
+            bad_scopes = [s for s in req_scopes if s not in allowed_set]
+            if bad_scopes:
+                _redirect_err("invalid_scope", f"Unauthorized or unknown scope(s): {' '.join(bad_scopes)}")
+                return
 
         if self.cfg.auto_approve_consent:
             code = self.rt.store.create_auth_code(
@@ -669,7 +943,7 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
             self._send_redirect(self._build_redirect_with_params(redirect_uri, ok_params))
             return
 
-        # Render CSRF-protected HTML consent page
+        # Render CSRF-protected HTML consent page with strict HTML escaping
         csrf_nonce = self.rt.store.create_csrf_nonce(
             {
                 "client_id": client.client_id,
@@ -721,10 +995,17 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
         except _PayloadTooLarge:
             self._send_json(413, {"error": "payload_too_large"})
             return
+        except _BadFraming as exc:
+            self._send_json(400, {"error": "invalid_request", "error_description": str(exc)})
+            return
 
         form = {k: v[0] for k, v in parse_qs(raw.decode("utf-8", errors="replace")).items() if v}
         basic_cid, basic_secret = self._extract_basic_client()
-        client_id = basic_cid or form.get("client_id", "")
+        form_cid = form.get("client_id", "")
+        if basic_cid and form_cid and not constant_time_eq(basic_cid, form_cid):
+            self._send_json(400, {"error": "invalid_request", "error_description": "Conflicting client_id in Basic auth and body"})
+            return
+        client_id = basic_cid or form_cid
         client_secret = basic_secret or form.get("client_secret")
 
         client = self.rt.store.get_client(client_id) if client_id else None
@@ -765,7 +1046,6 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "invalid_grant", "error_description": "Invalid authorization code"})
                 return
 
-            # Single-use replay detection: revoke issued token family immediately!
             if rec["used_at"] is not None:
                 revoked = 0
                 if rec.get("token_family_id"):
@@ -821,11 +1101,35 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "invalid_grant", "error_description": pkce_err})
                 return
 
-            access_token, refresh_token, family_id, access_id = self.rt.store.mark_auth_code_used_and_issue_tokens(
+            # Atomic single-use CAS: defeats concurrent auth-code replay races
+            ex_status, ex_data = self.rt.store.exchange_auth_code_atomic(
                 code=code,
                 access_ttl=self.cfg.access_token_ttl_seconds,
                 refresh_ttl=self.cfg.refresh_token_ttl_seconds,
             )
+            if ex_status == "replay" and ex_data:
+                self.rt.audit.log(
+                    "auth_code_replay_detected",
+                    outcome="deny",
+                    request_id=req_id,
+                    client_ip=self._client_ip(),
+                    client_id=client.client_id,
+                    subject=ex_data.get("subject"),
+                    reason="concurrent_auth_code_replay_family_revoked",
+                    extra={
+                        "token_family_id": ex_data.get("token_family_id"),
+                        "revoked_tokens": ex_data.get("revoked_tokens", 0),
+                    },
+                )
+                self._send_json(
+                    400,
+                    {"error": "invalid_grant", "error_description": "Authorization code replay detected; tokens revoked"},
+                )
+                return
+            if ex_status != "ok" or not ex_data:
+                self._send_json(400, {"error": "invalid_grant", "error_description": "Authorization code exchange failed"})
+                return
+
             self.rt.audit.log(
                 "token_issued",
                 outcome="allow",
@@ -833,17 +1137,17 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
                 client_ip=self._client_ip(),
                 client_id=client.client_id,
                 subject=rec["subject"],
-                token_id=access_id,
+                token_id=ex_data["access_id"],
                 scopes=[s for s in rec["scope"].split() if s],
-                extra={"grant_type": "authorization_code", "token_family_id": family_id},
+                extra={"grant_type": "authorization_code", "token_family_id": ex_data["family_id"]},
             )
             self._send_json(
                 200,
                 {
-                    "access_token": access_token,
+                    "access_token": ex_data["access_token"],
                     "token_type": "Bearer",
                     "expires_in": self.cfg.access_token_ttl_seconds,
-                    "refresh_token": refresh_token,
+                    "refresh_token": ex_data["refresh_token"],
                     "scope": rec["scope"],
                     "resource": rec["resource"],
                 },
@@ -864,7 +1168,7 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
                     return
                 req_res_norm = norm_res
 
-            req_scopes = [s for s in form["scope"].split() if s] if form.get("scope") else None
+            req_scopes = [s for s in form["scope"].split() if s] if "scope" in form else None
 
             status, data = self.rt.store.rotate_refresh_token(
                 refresh_token=rt_val,
@@ -943,6 +1247,9 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
         except _PayloadTooLarge:
             self._send_json(413, {"error": "payload_too_large"})
             return
+        except _BadFraming as exc:
+            self._send_json(400, {"error": "invalid_request", "error_description": str(exc)})
+            return
 
         form = {k: v[0] for k, v in parse_qs(raw.decode("utf-8", errors="replace")).items() if v}
         token = form.get("token", "")
@@ -967,7 +1274,6 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
                 token_id=token_fingerprint(token),
                 extra={"revoked": revoked, "token_family_id": family_id},
             )
-        # RFC 7009 §2.2: always 200 OK even if token was unknown
         self._send_json(200, {"revoked": True})
 
     # ---- MCP Reverse Proxy Endpoint ----
@@ -976,7 +1282,28 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
         if not self._check_ip_rate_limit(req_id, self.cfg.mcp_path):
             return
 
-        # Enforce max_body_bytes early
+        # OAuth 2.1 §5.1.2: MUST reject Bearer access_token in URI query string
+        if query_str:
+            q_params = parse_qs(query_str, keep_blank_values=True)
+            if any(k.lower() == "access_token" for k in q_params):
+                self.rt.audit.log(
+                    "mcp_auth",
+                    outcome="deny",
+                    request_id=req_id,
+                    client_ip=self._client_ip(),
+                    method=self.command,
+                    path=self.cfg.mcp_path,
+                    reason="query_string_access_token_forbidden",
+                )
+                self._send_json(
+                    400,
+                    {
+                        "error": "invalid_request",
+                        "error_description": "OAuth 2.1 forbids passing access_token in URI query string; use Authorization: Bearer header",
+                    },
+                )
+                return
+
         try:
             body = self._read_body_bounded() if self.command == "POST" else b""
         except _PayloadTooLarge as exc:
@@ -990,6 +1317,9 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
                 reason=f"payload_too_large:{exc}",
             )
             self._send_json(413, {"error": "payload_too_large", "error_description": str(exc)})
+            return
+        except _BadFraming as exc:
+            self._send_json(400, {"error": "invalid_request", "error_description": str(exc)})
             return
 
         token = self._extract_bearer()
@@ -1011,7 +1341,6 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # Verify token in local_as or external_idp mode
         subject = ""
         client_id = ""
         scopes: List[str] = []
@@ -1058,7 +1387,6 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # Per-client rate limit
         c_allowed, c_retry = self.rt.client_limiter.allow(client_id)
         if not c_allowed:
             self.rt.audit.log(
@@ -1078,11 +1406,8 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # MCP Policy enforcement
         if self.command == "POST":
             decision = self.rt.policy.authorize_jsonrpc_body(body, scopes)
-        elif self.command == "GET":
-            decision = self.rt.policy.authorize_sse(scopes)
         else:
             decision = self.rt.policy.authorize_sse(scopes)
 
@@ -1122,7 +1447,30 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # Forward to upstream MCP server with verified identity headers
+        # Per-tool rate limits (e.g. tighter limits for destructive/expensive tools)
+        for tname in decision.tools_called:
+            t_lim = self.rt.tool_limiters.get(tname)
+            if t_lim is not None:
+                t_ok, t_retry = t_lim.allow(f"{client_id}:{tname}")
+                if not t_ok:
+                    self.rt.audit.log(
+                        "rate_limit_exceeded",
+                        outcome="deny",
+                        request_id=req_id,
+                        client_ip=self._client_ip(),
+                        client_id=client_id,
+                        subject=subject,
+                        token_id=tok_id,
+                        tool_name=tname,
+                        reason="per_tool_limit",
+                    )
+                    self._send_json(
+                        429,
+                        {"error": "too_many_requests", "error_description": f"Rate limit exceeded for tool '{tname}'"},
+                        extra_headers=[("Retry-After", str(t_retry))],
+                    )
+                    return
+
         incoming_hdrs = {k: v for k, v in self.headers.items()}
         identity_hdrs = {
             "X-MCP-Subject": subject,
@@ -1131,7 +1479,7 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
             "X-Request-ID": req_id,
         }
         try:
-            up_status, up_headers, up_body = self.rt.upstream.forward(
+            up_status, up_headers, up_body, sse_iter = self.rt.upstream.forward_or_stream(
                 method=self.command,
                 query_string=query_str,
                 incoming_headers=incoming_hdrs,
@@ -1154,20 +1502,84 @@ class _MCPProxyHandler(BaseHTTPRequestHandler):
             self._send_json(exc.status_code, {"error": "bad_gateway", "error_description": "Upstream MCP error"})
             return
 
-        # Filter tools/list, resources/list, prompts/list responses by authorized scopes
         content_type = "application/json; charset=utf-8"
         for k, v in up_headers:
             if k.lower() == "content-type":
                 content_type = v
                 break
 
+        # True streaming SSE passthrough with inline event filtering & poisoning/rug-pull checks
+        if sse_iter is not None:
+            self.send_response(up_status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            for k, v in SECURITY_HEADERS.items():
+                self.send_header(k, v)
+            for k, v in up_headers:
+                if k.lower() not in ("content-type", "content-length", "connection"):
+                    self.send_header(k, v)
+            self.send_header("X-Request-ID", req_id)
+            self.end_headers()
+
+            stream_alerts: List[ToolSecurityAlert] = []
+            try:
+                for raw_event in sse_iter:
+                    if decision.list_request_map:
+                        ev_text = raw_event.decode("utf-8", errors="replace")
+                        filtered_ev = self.rt.policy.filter_sse_event(
+                            ev_text,
+                            scopes,
+                            decision.list_request_map,
+                            stream_alerts,
+                        )
+                        self.wfile.write(filtered_ev.encode("utf-8"))
+                    else:
+                        self.wfile.write(raw_event)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            if stream_alerts:
+                self._log_tool_alerts(
+                    stream_alerts,
+                    req_id=req_id,
+                    client_id=client_id,
+                    subject=subject,
+                    token_id=tok_id,
+                )
+            self.rt.audit.log(
+                "mcp_request",
+                outcome="allow",
+                request_id=req_id,
+                client_ip=self._client_ip(),
+                client_id=client_id,
+                subject=subject,
+                token_id=tok_id,
+                method=self.command,
+                path=self.cfg.mcp_path,
+                mcp_method=",".join(decision.mcp_methods) if decision.mcp_methods else None,
+                tool_name=",".join(decision.tools_called) if decision.tools_called else None,
+                scopes=scopes,
+                extra={"upstream_status": up_status, "streaming_sse": True},
+            )
+            return
+
+        assert up_body is not None
         if decision.list_request_map and up_status == 200:
-            up_body = self.rt.policy.filter_response_body(
+            up_body, alerts = self.rt.policy.filter_response_body_with_alerts(
                 content_type,
                 up_body,
                 scopes,
                 decision.list_request_map,
             )
+            if alerts:
+                self._log_tool_alerts(
+                    alerts,
+                    req_id=req_id,
+                    client_id=client_id,
+                    subject=subject,
+                    token_id=tok_id,
+                )
 
         self.rt.audit.log(
             "mcp_request",

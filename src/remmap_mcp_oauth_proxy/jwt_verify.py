@@ -1,23 +1,23 @@
-"""External IdP token verifier: RFC 7662 introspection (TTL cache + SSRF guard) and JWT verification (pure stdlib)."""
+"""External IdP token verifier: RFC 7662 introspection (pinned-IP SSRF guard + TTL cache) and hardened JWT verification."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
-import http.client
 import json
-import ssl
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode, urlsplit
 
+from . import __version__
 from .config import ExternalIdPConfig
 from .security import (
     b64url_decode,
     constant_time_eq,
+    create_pinned_connection,
     normalize_resource_uri,
     sha256_hex,
     token_fingerprint,
@@ -37,6 +37,13 @@ _HMAC_HASHES = {
     "HS512": hashlib.sha512,
 }
 
+_DISALLOWED_JWT_TYPS = {
+    "refresh+jwt",
+    "logout+jwt",
+    "secevent+jwt",
+    "id_token",
+}
+
 
 @dataclass
 class VerifiedToken:
@@ -46,6 +53,11 @@ class VerifiedToken:
     resource: str
     token_id: str
     exp: float
+
+
+def _is_numeric_timestamp(val: Any) -> bool:
+    """Return True if val is an int or float (explicitly excluding bool)."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
 def _verify_rsa_pkcs1v15(alg: str, signing_input: bytes, signature: bytes, n_b64: str, e_b64: str) -> bool:
@@ -115,15 +127,15 @@ def _ssrf_safe_http_request(
     timeout: float = 5.0,
     allow_private: bool = False,
 ) -> Tuple[int, bytes]:
-    """Perform a single SSRF-guarded HTTP/HTTPS request without following redirects."""
-    ok, reason, _ = validate_url_ssrf(
+    """Perform a single pinned-IP SSRF-guarded HTTP/HTTPS request without following redirects."""
+    ok, reason, resolved_ips = validate_url_ssrf(
         url,
         allow_loopback=allow_private,
         allow_private=allow_private,
         allow_http=allow_private,
         resolve_dns=True,
     )
-    if not ok:
+    if not ok or not resolved_ips:
         raise ValueError(f"SSRF guard blocked outbound IdP request: {reason}")
 
     parsed = urlsplit(url)
@@ -134,15 +146,19 @@ def _ssrf_safe_http_request(
     if parsed.query:
         path = f"{path}?{parsed.query}"
 
-    conn: http.client.HTTPConnection
-    if scheme == "https":
-        ctx = ssl.create_default_context()
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
-    else:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
-
+    conn = create_pinned_connection(
+        scheme,
+        host,
+        port,
+        pinned_ip=resolved_ips[0],
+        timeout=timeout,
+    )
     try:
-        req_headers = {"User-Agent": "remmap-mcp-oauth-proxy/0.1.0", "Accept": "application/json"}
+        req_headers = {
+            "Host": parsed.netloc,
+            "User-Agent": f"remmap-mcp-oauth-proxy/{__version__}",
+            "Accept": "application/json",
+        }
         if headers:
             req_headers.update(headers)
         conn.request(method, path, body=body, headers=req_headers)
@@ -155,46 +171,50 @@ def _ssrf_safe_http_request(
 
 
 class ExternalTokenVerifier:
-    """Verifies Bearer tokens against an external IdP via JWT/JWKS or RFC 7662 introspection."""
+    """Verifies Bearer tokens against an external IdP via hardened JWT/JWKS or RFC 7662 introspection."""
 
     def __init__(self, cfg: ExternalIdPConfig, expected_resource: str) -> None:
         self.cfg = cfg
         self.expected_resource = normalize_resource_uri(expected_resource)
         self._lock = threading.Lock()
-        # sha256(token) -> (VerifiedToken | None, cache_expiry_epoch)
         self._introspection_cache: Dict[str, Tuple[Optional[VerifiedToken], float]] = {}
         self._jwks_cache: Optional[Tuple[Dict[str, Any], float]] = None
+        self._last_jwks_force_refresh: float = 0.0
 
     def verify(self, token: str) -> Tuple[Optional[VerifiedToken], str]:
         if not token:
             return None, "missing_token"
 
-        # 1. Try local JWT verification if token looks like a 3-part JWT and JWT verification is configured
+        if len(token.encode("utf-8", errors="ignore")) > self.cfg.jwt_max_token_bytes:
+            return None, "token_too_large"
+
         if token.count(".") == 2 and (
             self.cfg.jwt_hs256_secret or self.cfg.jwt_jwks or self.cfg.jwt_jwks_url
         ):
             vt, reason = self.verify_jwt(token)
             if vt is not None:
                 return vt, "ok"
-            # If introspection is NOT configured, return the JWT failure directly
             if not self.cfg.introspection_url:
                 return None, reason
 
-        # 2. Try RFC 7662 introspection
         if self.cfg.introspection_url:
             return self.verify_introspection(token)
 
         return None, "invalid_token"
 
-    def _get_jwks(self) -> Optional[Dict[str, Any]]:
+    def _get_jwks(self, *, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
         if self.cfg.jwt_jwks is not None:
             return self.cfg.jwt_jwks
         if not self.cfg.jwt_jwks_url:
             return None
         now = time.time()
         with self._lock:
-            if self._jwks_cache and self._jwks_cache[1] > now:
+            if not force_refresh and self._jwks_cache and self._jwks_cache[1] > now:
                 return self._jwks_cache[0]
+            if force_refresh and (now - self._last_jwks_force_refresh) < 15.0:
+                return self._jwks_cache[0] if self._jwks_cache else None
+            if force_refresh:
+                self._last_jwks_force_refresh = now
         try:
             status, data = _ssrf_safe_http_request(
                 self.cfg.jwt_jwks_url,
@@ -213,7 +233,39 @@ class ExternalTokenVerifier:
             return None
         return None
 
+    def _verify_rsa_with_jwks(
+        self,
+        jwks: Dict[str, Any],
+        alg: str,
+        kid: Optional[str],
+        signing_input: bytes,
+        signature: bytes,
+    ) -> Tuple[bool, bool]:
+        """Return (verified, kid_matched_any_key)."""
+        kid_matched = False
+        for jwk in jwks.get("keys", []):
+            if not isinstance(jwk, dict) or jwk.get("kty") != "RSA":
+                continue
+            if jwk.get("use") and jwk.get("use") != "sig":
+                continue
+            # JWK alg pinning: if JWK specifies an alg, it MUST match header alg
+            if jwk.get("alg") and jwk.get("alg") != alg:
+                continue
+            if kid is not None:
+                if jwk.get("kid") != kid:
+                    continue
+                kid_matched = True
+            n_val = jwk.get("n")
+            e_val = jwk.get("e")
+            if isinstance(n_val, str) and isinstance(e_val, str):
+                if _verify_rsa_pkcs1v15(alg, signing_input, signature, n_val, e_val):
+                    return True, True
+        return False, kid_matched
+
     def verify_jwt(self, token: str) -> Tuple[Optional[VerifiedToken], str]:
+        if len(token.encode("utf-8", errors="ignore")) > self.cfg.jwt_max_token_bytes:
+            return None, "token_too_large"
+
         parts = token.split(".")
         if len(parts) != 3:
             return None, "malformed_jwt"
@@ -227,6 +279,28 @@ class ExternalTokenVerifier:
 
         if not isinstance(header, dict) or not isinstance(claims, dict):
             return None, "malformed_jwt"
+
+        # RFC 7515 §4.1.11: reject any JWT with unsupported 'crit' header extensions
+        if "crit" in header:
+            return None, "unsupported_crit_header"
+
+        # Reject disallowed token types (e.g. refresh+jwt, logout+jwt) and enforce optional jwt_required_typ
+        typ = header.get("typ")
+        if typ is not None:
+            if not isinstance(typ, str):
+                return None, "malformed_typ"
+            typ_norm = typ.lower()
+            if typ_norm.startswith("application/"):
+                typ_norm = typ_norm[len("application/"):]
+            if typ_norm in _DISALLOWED_JWT_TYPS:
+                return None, f"disallowed_typ:{typ}"
+        if self.cfg.jwt_required_typ:
+            req_typ = self.cfg.jwt_required_typ.lower()
+            got_typ = (typ or "").lower()
+            if got_typ.startswith("application/"):
+                got_typ = got_typ[len("application/"):]
+            if got_typ != req_typ:
+                return None, f"typ_mismatch:{typ or 'missing'}"
 
         alg = header.get("alg")
         if not isinstance(alg, str) or not alg or alg.lower() == "none":
@@ -250,24 +324,18 @@ class ExternalTokenVerifier:
             if not hmac.compare_digest(signature, expected_sig):
                 return None, "invalid_signature"
         elif alg in _RSA_DIGEST_INFO:
-            jwks = self._get_jwks()
+            jwks = self._get_jwks(force_refresh=False)
             if not jwks or not isinstance(jwks.get("keys"), list):
                 return None, "jwks_unavailable"
-            kid = header.get("kid")
-            verified = False
-            for jwk in jwks["keys"]:
-                if not isinstance(jwk, dict) or jwk.get("kty") != "RSA":
-                    continue
-                if kid and jwk.get("kid") and jwk.get("kid") != kid:
-                    continue
-                if jwk.get("use") and jwk.get("use") != "sig":
-                    continue
-                n_val = jwk.get("n")
-                e_val = jwk.get("e")
-                if isinstance(n_val, str) and isinstance(e_val, str):
-                    if _verify_rsa_pkcs1v15(alg, signing_input, signature, n_val, e_val):
-                        verified = True
-                        break
+            raw_kid = header.get("kid")
+            if raw_kid is not None and not isinstance(raw_kid, str):
+                return None, "malformed_kid"
+            verified, kid_matched = self._verify_rsa_with_jwks(jwks, alg, raw_kid, signing_input, signature)
+            # Key rotation support: if kid wasn't found in cached JWKS, force-refresh once (rate-limited)
+            if not verified and raw_kid and not kid_matched and self.cfg.jwt_jwks_url:
+                fresh_jwks = self._get_jwks(force_refresh=True)
+                if fresh_jwks:
+                    verified, _ = self._verify_rsa_with_jwks(fresh_jwks, alg, raw_kid, signing_input, signature)
             if not verified:
                 return None, "invalid_signature"
         else:
@@ -276,17 +344,22 @@ class ExternalTokenVerifier:
         now = time.time()
         skew = float(self.cfg.jwt_clock_skew_seconds)
 
-        # exp is mandatory
+        # exp is mandatory and must not be bool
         exp = claims.get("exp")
-        if not isinstance(exp, (int, float)):
+        if not _is_numeric_timestamp(exp):
             return None, "missing_exp"
         if float(exp) + skew <= now:
             return None, "token_expired"
 
         nbf = claims.get("nbf")
         if nbf is not None:
-            if not isinstance(nbf, (int, float)) or float(nbf) - skew > now:
+            if not _is_numeric_timestamp(nbf) or float(nbf) - skew > now:
                 return None, "token_not_yet_valid"
+
+        iat = claims.get("iat")
+        if iat is not None:
+            if not _is_numeric_timestamp(iat) or float(iat) - skew > now:
+                return None, "token_issued_in_future"
 
         if self.cfg.jwt_issuer:
             iss = claims.get("iss")
@@ -295,6 +368,11 @@ class ExternalTokenVerifier:
 
         if not _audience_matches(claims.get("aud"), self.expected_resource):
             return None, "audience_mismatch"
+
+        if self.cfg.jwt_allowed_azp:
+            azp = claims.get("azp")
+            if not isinstance(azp, str) or not any(constant_time_eq(azp, a) for a in self.cfg.jwt_allowed_azp):
+                return None, "azp_mismatch"
 
         sub = str(claims.get("sub") or claims.get("client_id") or "unknown")
         cid = str(claims.get("client_id") or claims.get("azp") or sub)
@@ -355,10 +433,27 @@ class ExternalTokenVerifier:
             self._cache_put(cache_key, None, now + min(5.0, float(self.cfg.introspection_cache_ttl_seconds)))
             return None, "inactive_token"
 
+        if self.cfg.jwt_issuer and data.get("iss") is not None:
+            if not isinstance(data.get("iss"), str) or not constant_time_eq(data["iss"], self.cfg.jwt_issuer):
+                return None, "issuer_mismatch"
+
         if not _audience_matches(data.get("aud"), self.expected_resource):
             return None, "audience_mismatch"
 
-        exp_val = float(data.get("exp") or (now + self.cfg.introspection_cache_ttl_seconds))
+        skew = float(self.cfg.jwt_clock_skew_seconds)
+        nbf = data.get("nbf")
+        if nbf is not None:
+            if not _is_numeric_timestamp(nbf) or float(nbf) - skew > now:
+                return None, "token_not_yet_valid"
+
+        raw_exp = data.get("exp")
+        if raw_exp is not None:
+            if not _is_numeric_timestamp(raw_exp):
+                return None, "malformed_exp"
+            exp_val = float(raw_exp)
+        else:
+            exp_val = now + float(self.cfg.introspection_cache_ttl_seconds)
+
         if exp_val <= now:
             return None, "token_expired"
 

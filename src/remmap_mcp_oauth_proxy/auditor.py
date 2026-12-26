@@ -1,16 +1,15 @@
-"""MCP OAuth 2.1 live compliance & security auditor (SSRF-guarded, pure stdlib)."""
+"""MCP OAuth 2.1 live compliance & security auditor (pinned-IP SSRF-guarded, SARIF 2.1.0, pure stdlib)."""
 
 from __future__ import annotations
 
-import http.client
 import json
 import re
-import ssl
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-from .security import is_loopback_host, validate_url_ssrf
+from . import __version__
+from .security import create_pinned_connection, is_loopback_host, validate_url_ssrf
 
 
 @dataclass
@@ -40,14 +39,14 @@ def _safe_request(
     timeout: float = 10.0,
     allow_loopback: bool = False,
 ) -> Tuple[Optional[int], Dict[str, str], bytes, Optional[str]]:
-    ok, reason, _ = validate_url_ssrf(
+    ok, reason, resolved_ips = validate_url_ssrf(
         url,
         allow_loopback=allow_loopback,
         allow_private=False,
         allow_http=allow_loopback,
         resolve_dns=True,
     )
-    if not ok:
+    if not ok or not resolved_ips:
         return None, {}, b"", f"SSRF guard blocked URL '{url}': {reason}"
 
     parsed = urlsplit(url)
@@ -58,15 +57,19 @@ def _safe_request(
     if parsed.query:
         path = f"{path}?{parsed.query}"
 
-    conn: http.client.HTTPConnection
-    if scheme == "https":
-        ctx = ssl.create_default_context()
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
-    else:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
-
+    conn = create_pinned_connection(
+        scheme,
+        host,
+        port,
+        pinned_ip=resolved_ips[0],
+        timeout=timeout,
+    )
     try:
-        req_hdrs = {"User-Agent": "remmap-mcp-oauth-proxy-auditor/0.1.0", "Accept": "application/json"}
+        req_hdrs = {
+            "Host": parsed.netloc,
+            "User-Agent": f"remmap-mcp-oauth-proxy-auditor/{__version__}",
+            "Accept": "application/json",
+        }
         if headers:
             req_hdrs.update(headers)
         if body is not None:
@@ -92,7 +95,7 @@ def audit_mcp_server(
     timeout: float = 10.0,
     active_dcr_probe: bool = False,
 ) -> Dict[str, Any]:
-    """Run MCP OAuth 2.1 security & compliance checks against a target MCP endpoint URL."""
+    """Run 14 MCP OAuth 2.1 security & compliance checks (AUD001-AUD014) against a target MCP endpoint URL."""
     findings: List[AuditFinding] = []
 
     ok, reason, _ = validate_url_ssrf(
@@ -129,7 +132,7 @@ def audit_mcp_server(
             AuditFinding("AUD001", "CRITICAL", "fail", "Plain HTTP transport", "MCP endpoint must use HTTPS.")
         )
 
-    # AUD002 & AUD003: Unauthenticated MCP POST -> must return 401 + WWW-Authenticate resource_metadata
+    # AUD002 & AUD003 & AUD006 & AUD012: Unauthenticated MCP POST
     probe_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode("utf-8")
     st, hdrs, _, err = _safe_request(
         url,
@@ -159,6 +162,28 @@ def audit_mcp_server(
                     f"Advertises resource_metadata={resource_metadata_url}",
                 )
             )
+            # AUD011: resource_metadata URL HTTPS enforcement
+            rm_parsed = urlsplit(resource_metadata_url)
+            if rm_parsed.scheme.lower() == "https" or is_loopback_host(rm_parsed.hostname):
+                findings.append(
+                    AuditFinding(
+                        "AUD011",
+                        "PASS",
+                        "pass",
+                        "resource_metadata URL transport valid",
+                        f"Uses {rm_parsed.scheme}://{rm_parsed.netloc}.",
+                    )
+                )
+            else:
+                findings.append(
+                    AuditFinding(
+                        "AUD011",
+                        "HIGH",
+                        "fail",
+                        "resource_metadata URL uses plain HTTP on non-loopback host",
+                        f"Advertised {resource_metadata_url}",
+                    )
+                )
         else:
             findings.append(
                 AuditFinding(
@@ -177,6 +202,10 @@ def audit_mcp_server(
             missing_sec.append("X-Content-Type-Options: nosniff")
         if not hdrs.get("x-frame-options"):
             missing_sec.append("X-Frame-Options")
+        if not hdrs.get("content-security-policy"):
+            missing_sec.append("Content-Security-Policy")
+        if not hdrs.get("referrer-policy"):
+            missing_sec.append("Referrer-Policy")
         if missing_sec:
             findings.append(
                 AuditFinding(
@@ -189,7 +218,35 @@ def audit_mcp_server(
             )
         else:
             findings.append(
-                AuditFinding("AUD006", "PASS", "pass", "Security headers present", "Cache-Control, nosniff, X-Frame-Options set.")
+                AuditFinding(
+                    "AUD006",
+                    "PASS",
+                    "pass",
+                    "Security headers present",
+                    "Cache-Control, nosniff, X-Frame-Options, CSP, and Referrer-Policy set.",
+                )
+            )
+        # AUD012: CORS wildcard check
+        acao = hdrs.get("access-control-allow-origin", "").strip()
+        if acao == "*":
+            findings.append(
+                AuditFinding(
+                    "AUD012",
+                    "HIGH",
+                    "fail",
+                    "Wildcard CORS (Access-Control-Allow-Origin: *) on MCP endpoint",
+                    "Restrict Access-Control-Allow-Origin to explicit trusted origins.",
+                )
+            )
+        else:
+            findings.append(
+                AuditFinding(
+                    "AUD012",
+                    "PASS",
+                    "pass",
+                    "No wildcard CORS on MCP endpoint",
+                    f"Access-Control-Allow-Origin={acao or '<absent>'}.",
+                )
             )
     else:
         findings.append(
@@ -245,7 +302,7 @@ def audit_mcp_server(
                 AuditFinding("AUD004", "HIGH", "fail", "Invalid JSON in Protected Resource Metadata", str(exc))
             )
 
-    # AUD005: Authorization Server Metadata (RFC 8414) + PKCE S256 check
+    # AUD005 & AUD013: Authorization Server Metadata (RFC 8414) + PKCE S256 + OAuth 2.1 grants
     dcr_endpoint: Optional[str] = None
     as_origin = auth_servers[0].rstrip("/") if auth_servers else origin
     asm_url = f"{as_origin}/.well-known/oauth-authorization-server"
@@ -295,6 +352,35 @@ def audit_mcp_server(
                         f"code_challenge_methods_supported={pkce_methods}",
                     )
                 )
+
+            # AUD013: Legacy OAuth 2.0 grants/response types removed in OAuth 2.1
+            resp_types = set(asm.get("response_types_supported") or [])
+            grant_types = set(asm.get("grant_types_supported") or [])
+            legacy_issues = []
+            if "token" in resp_types:
+                legacy_issues.append("implicit response_type 'token'")
+            if "password" in grant_types:
+                legacy_issues.append("ROPC grant_type 'password'")
+            if legacy_issues:
+                findings.append(
+                    AuditFinding(
+                        "AUD013",
+                        "HIGH",
+                        "fail",
+                        "Deprecated OAuth 2.0 flows advertised (prohibited in OAuth 2.1)",
+                        "Found: " + ", ".join(legacy_issues),
+                    )
+                )
+            else:
+                findings.append(
+                    AuditFinding(
+                        "AUD013",
+                        "PASS",
+                        "pass",
+                        "OAuth 2.1 grant/response types clean",
+                        f"response_types={sorted(resp_types)}, grant_types={sorted(grant_types)}",
+                    )
+                )
         except Exception as exc:
             findings.append(AuditFinding("AUD005", "HIGH", "fail", "Invalid AS metadata JSON", str(exc)))
 
@@ -321,6 +407,108 @@ def audit_mcp_server(
                 "fail",
                 "Forged alg:none Bearer token was NOT rejected with 401",
                 f"Got HTTP {forged_st}.",
+            )
+        )
+
+    # AUD009: Origin DNS-rebinding rejection probe
+    orig_st, _, _, orig_err = _safe_request(
+        url,
+        method="POST",
+        headers={"Content-Type": "application/json", "Origin": "https://evil-dns-rebind.example"},
+        body=probe_body,
+        timeout=timeout,
+        allow_loopback=allow_loopback,
+    )
+    if orig_err:
+        findings.append(AuditFinding("AUD009", "MEDIUM", "warn", "Origin DNS-rebinding probe failed", orig_err))
+    elif orig_st == 403:
+        findings.append(
+            AuditFinding(
+                "AUD009",
+                "PASS",
+                "pass",
+                "Untrusted Origin header rejected (DNS-rebinding protection)",
+                "Returned HTTP 403 for Origin: https://evil-dns-rebind.example.",
+            )
+        )
+    else:
+        findings.append(
+            AuditFinding(
+                "AUD009",
+                "HIGH",
+                "fail",
+                "Untrusted Origin header not rejected with 403 (DNS-rebinding risk)",
+                f"Expected HTTP 403 for untrusted Origin, got HTTP {orig_st}.",
+            )
+        )
+
+    # AUD014: Origin: null rejection probe
+    null_st, _, _, null_err = _safe_request(
+        url,
+        method="POST",
+        headers={"Content-Type": "application/json", "Origin": "null"},
+        body=probe_body,
+        timeout=timeout,
+        allow_loopback=allow_loopback,
+    )
+    if null_err:
+        findings.append(AuditFinding("AUD014", "LOW", "warn", "Origin: null probe failed", null_err))
+    elif null_st == 403:
+        findings.append(
+            AuditFinding("AUD014", "PASS", "pass", "Origin: null rejected", "Returned HTTP 403 for Origin: null.")
+        )
+    else:
+        findings.append(
+            AuditFinding(
+                "AUD014",
+                "MEDIUM",
+                "warn",
+                "Origin: null not rejected with 403",
+                f"Expected HTTP 403 for Origin: null, got HTTP {null_st}.",
+            )
+        )
+
+    # AUD010: OAuth 2.1 §5.1.2 Bearer token in query string rejection probe
+    sep = "&" if "?" in url else "?"
+    q_url = f"{url}{sep}access_token=remmap_audit_probe_token"
+    q_st, _, _, q_err = _safe_request(
+        q_url,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+        body=probe_body,
+        timeout=timeout,
+        allow_loopback=allow_loopback,
+    )
+    if q_err:
+        findings.append(AuditFinding("AUD010", "MEDIUM", "warn", "Query-string token probe failed", q_err))
+    elif q_st == 400:
+        findings.append(
+            AuditFinding(
+                "AUD010",
+                "PASS",
+                "pass",
+                "Query-string access_token rejected (OAuth 2.1 §5.1.2)",
+                "Returned HTTP 400 invalid_request.",
+            )
+        )
+    elif q_st == 401:
+        findings.append(
+            AuditFinding(
+                "AUD010",
+                "LOW",
+                "warn",
+                "Query-string access_token returned 401 instead of explicit 400",
+                "Prefer rejecting ?access_token= with HTTP 400 before auth to prevent upstream log leakage.",
+            )
+        )
+    else:
+        findings.append(
+            AuditFinding(
+                "AUD010",
+                "CRITICAL",
+                "fail",
+                "Query-string access_token not rejected",
+                f"Got HTTP {q_st}.",
             )
         )
 
@@ -368,3 +556,85 @@ def _summarize(findings: List[AuditFinding]) -> Dict[str, int]:
         "warn": sum(1 for f in findings if f.status == "warn"),
         "fail": sum(1 for f in findings if f.status == "fail"),
     }
+
+
+def _sarif_level(severity: str) -> str:
+    s = severity.upper()
+    if s in ("CRITICAL", "HIGH"):
+        return "error"
+    if s == "MEDIUM":
+        return "warning"
+    return "note"
+
+
+def build_sarif_report(
+    *,
+    findings: List[Dict[str, str]],
+    target_uri: str,
+    mode: str = "audit",
+) -> Dict[str, Any]:
+    """Build a SARIF 2.1.0 document for GitHub Code Scanning / SIEM ingestion."""
+    rules_map: Dict[str, Dict[str, Any]] = {}
+    results: List[Dict[str, Any]] = []
+
+    for f in findings:
+        # For live audit reports, omit PASS entries from SARIF alerts
+        if f.get("status") == "pass":
+            continue
+        rid = f["rule_id"]
+        sev = f.get("severity", "MEDIUM")
+        title = f.get("title") or f.get("message") or rid
+        detail = f.get("detail") or f.get("remediation") or title
+        msg = f"{title}: {detail}" if detail != title else title
+
+        if rid not in rules_map:
+            rules_map[rid] = {
+                "id": rid,
+                "shortDescription": {"text": title},
+                "fullDescription": {"text": detail},
+                "defaultConfiguration": {"level": _sarif_level(sev)},
+                "properties": {"security-severity": _security_severity_score(sev)},
+            }
+
+        results.append(
+            {
+                "ruleId": rid,
+                "level": _sarif_level(sev),
+                "message": {"text": msg},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": target_uri},
+                        }
+                    }
+                ],
+            }
+        )
+
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": f"remmap-mcp-oauth-proxy ({mode})",
+                        "version": __version__,
+                        "informationUri": "https://github.com/remmapai/remmap-mcp-oauth-proxy",
+                        "rules": list(rules_map.values()),
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+
+
+def _security_severity_score(severity: str) -> str:
+    return {
+        "CRITICAL": "9.5",
+        "HIGH": "7.5",
+        "MEDIUM": "5.0",
+        "LOW": "2.5",
+        "INFO": "1.0",
+    }.get(severity.upper(), "4.0")

@@ -1,24 +1,29 @@
-"""Core cryptographic, OAuth 2.1, SSRF, and rate-limiting primitives (pure stdlib)."""
+"""Core cryptographic, OAuth 2.1, pinned-IP SSRF, Origin, URI canonicalization, and rate-limiting primitives (pure stdlib)."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
+import http.client
 import ipaddress
+import math
+import posixpath
 import re
 import secrets
 import socket
+import ssl
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 # RFC 7636 code_verifier: 43..128 unreserved chars
 _PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
 # Base64url-nopad SHA-256 digest is 43 chars (allow 43..128 for strict base64url)
 _PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9\-_]{43,128}$")
 _CONTROL_OR_SPACE_RE = re.compile(r"[\x00-\x20\x7f]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _METADATA_IPS = {
     ipaddress.ip_address("169.254.169.254"),
@@ -26,6 +31,10 @@ _METADATA_IPS = {
     ipaddress.ip_address("100.100.100.200"),
     ipaddress.ip_address("fd00:ec2::254"),
 }
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
 
 SECURITY_HEADERS: Dict[str, str] = {
     "Cache-Control": "no-store",
@@ -82,6 +91,22 @@ def b64url_decode(data: str) -> bytes:
         raise ValueError("base64url input must be str")
     pad = (-len(data)) % 4
     return base64.urlsafe_b64decode((data + ("=" * pad)).encode("ascii"))
+
+
+def has_control_chars(value: str) -> bool:
+    """Return True if value contains ASCII control characters (0x00-0x1f, 0x7f)."""
+    return bool(_CONTROL_CHARS_RE.search(value))
+
+
+def shannon_entropy(value: str) -> float:
+    """Compute Shannon entropy in bits per character."""
+    if not value:
+        return 0.0
+    counts: Dict[str, int] = {}
+    for ch in value:
+        counts[ch] = counts.get(ch, 0) + 1
+    length = float(len(value))
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
 
 
 def compute_pkce_s256(code_verifier: str) -> str:
@@ -192,6 +217,73 @@ def normalize_resource_uri(uri: str) -> str:
     return urlunsplit((scheme, netloc, path, parsed.query, ""))
 
 
+def canonicalize_mcp_resource_uri(uri: str) -> Tuple[bool, str, str]:
+    r"""Canonicalize an MCP resource URI (e.g. file:///..., https://..., s3://...) to defeat traversal bypasses.
+
+    Defends against:
+    - Dot-segment traversal (file:///public/../secrets/key -> file:///secrets/key)
+    - Single & double percent-encoding (%2e%2e, %252e%252e, %2f, %5c)
+    - Backslash separators (file:///secrets\key -> file:///secrets/key)
+    - Mixed-case scheme or hostname (FILE:///secrets/ -> file:///secrets/)
+    - Null bytes and ASCII control characters
+    """
+    if not isinstance(uri, str) or not uri or len(uri) > 4096:
+        return False, "Resource URI must be a non-empty string <= 4096 chars", ""
+    if has_control_chars(uri):
+        return False, "Resource URI contains disallowed control characters", ""
+
+    # Decode up to 2 rounds to catch double-encoded traversal (%252e%252e, %252f, %2500)
+    decoded = uri.strip()
+    for _ in range(2):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if has_control_chars(decoded):
+        return False, "Decoded resource URI contains disallowed control characters", ""
+
+    normalized_slashes = decoded.replace("\\", "/")
+    parsed = urlsplit(normalized_slashes)
+    scheme = parsed.scheme.lower()
+    if not scheme:
+        return False, "Resource URI missing scheme", ""
+
+    host = (parsed.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return False, "Resource URI contains invalid port", ""
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+
+    raw_path = parsed.path or ""
+    had_trailing_slash = raw_path.endswith("/") and len(raw_path) > 1
+    if raw_path:
+        norm_path = posixpath.normpath(raw_path)
+        # posixpath.normpath("//foo") returns "//foo" per POSIX; collapse leading slashes
+        while norm_path.startswith("//"):
+            norm_path = norm_path[1:]
+        if not norm_path.startswith("/") and raw_path.startswith("/"):
+            norm_path = "/" + norm_path
+        if had_trailing_slash and not norm_path.endswith("/"):
+            norm_path += "/"
+    else:
+        norm_path = ""
+
+    # Preserve file:/// triple-slash authority form
+    if scheme == "file" and not netloc:
+        canon = f"file://{norm_path}"
+        if parsed.query:
+            canon = f"{canon}?{parsed.query}"
+        return True, "", canon
+
+    canon = urlunsplit((scheme, netloc, norm_path, parsed.query, ""))
+    return True, "", canon
+
+
 def validate_resource_uri(uri: str, allow_http_loopback: bool = True) -> Tuple[bool, str, str]:
     """Validate an RFC 8707 resource indicator URI. Returns (ok, reason, normalized_uri)."""
     if not isinstance(uri, str) or not uri or len(uri) > 2048:
@@ -217,14 +309,109 @@ def validate_resource_uri(uri: str, allow_http_loopback: bool = True) -> Tuple[b
     return True, "", normalize_resource_uri(uri)
 
 
+def normalize_origin(url_or_origin: str) -> Optional[str]:
+    """Extract canonical 'scheme://host[:port]' origin from a URL or Origin header value."""
+    if not isinstance(url_or_origin, str):
+        return None
+    s = url_or_origin.strip()
+    if not s or _CONTROL_OR_SPACE_RE.search(s):
+        return None
+    if s.lower() == "null":
+        return "null"
+    parsed = urlsplit(s)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        port = None
+    return f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
+
+
+def validate_origin_header(
+    origin_header: Optional[str],
+    *,
+    allowed_origins: List[str],
+    public_url: str,
+) -> Tuple[bool, str]:
+    """Validate HTTP Origin header per MCP spec to prevent DNS-rebinding & cross-origin attacks.
+
+    If Origin header is absent (non-browser CLI/agent clients), returns (True, "").
+    If Origin header is present, it MUST match either:
+    - an entry in allowed_origins (exact canonical origin),
+    - the canonical origin of public_url, or
+    - a loopback origin when public_url itself is loopback and allowed_origins is empty.
+    """
+    if origin_header is None or origin_header == "":
+        return True, ""
+
+    norm = normalize_origin(origin_header)
+    if norm is None:
+        return False, "Malformed Origin header"
+
+    allowed_norm = set()
+    for a in allowed_origins:
+        if a.strip() == "*":
+            return True, ""
+        na = normalize_origin(a)
+        if na:
+            allowed_norm.add(na)
+
+    if norm == "null":
+        if "null" in allowed_norm:
+            return True, ""
+        return False, "Origin 'null' is rejected (DNS-rebinding/sandbox protection)"
+
+    pub_norm = normalize_origin(public_url)
+    if pub_norm:
+        allowed_norm.add(pub_norm)
+
+    if norm in allowed_norm:
+        return True, ""
+
+    # If public_url is loopback and no explicit allowlist was set, permit loopback origins
+    pub_parsed = urlsplit(public_url)
+    if not allowed_origins and is_loopback_host(pub_parsed.hostname):
+        orig_parsed = urlsplit(norm)
+        if is_loopback_host(orig_parsed.hostname):
+            return True, ""
+
+    return False, f"Origin '{norm}' is not in allowed_origins"
+
+
 def _check_ip_allowed(
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
     *,
     allow_loopback: bool,
     allow_private: bool,
 ) -> Tuple[bool, str]:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
+    # Unwrap IPv6 transition mechanisms to inspect embedded IPv4
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        elif ip.sixtofour:
+            ok_v4, reason_v4 = _check_ip_allowed(ip.sixtofour, allow_loopback=allow_loopback, allow_private=allow_private)
+            if not ok_v4:
+                return False, f"Blocked 6to4 IP ({reason_v4})"
+        elif ip.teredo:
+            for embedded in ip.teredo:
+                ok_v4, reason_v4 = _check_ip_allowed(embedded, allow_loopback=allow_loopback, allow_private=allow_private)
+                if not ok_v4:
+                    return False, f"Blocked Teredo IP ({reason_v4})"
+        elif ip in _NAT64_NET:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            ok_v4, reason_v4 = _check_ip_allowed(embedded_v4, allow_loopback=allow_loopback, allow_private=allow_private)
+            if not ok_v4:
+                return False, f"Blocked NAT64 IP ({reason_v4})"
+
     if ip in _METADATA_IPS:
         return False, f"Blocked cloud metadata IP: {ip}"
     if ip.is_unspecified or ip.is_multicast:
@@ -235,9 +422,18 @@ def _check_ip_allowed(
         if not allow_loopback:
             return False, f"Blocked loopback IP: {ip}"
         return True, ""
-    if ip.is_private or ip.is_reserved:
+    if isinstance(ip, ipaddress.IPv4Address):
+        if ip in _CGNAT_NET:
+            if not allow_private:
+                return False, f"Blocked CGNAT shared-space IP: {ip}"
+            return True, ""
+        if ip in _BENCHMARK_NET:
+            if not allow_private:
+                return False, f"Blocked benchmarking IP: {ip}"
+            return True, ""
+    if ip.is_private or ip.is_reserved or not ip.is_global:
         if not allow_private:
-            return False, f"Blocked private/reserved IP: {ip}"
+            return False, f"Blocked private/non-global IP: {ip}"
         return True, ""
     return True, ""
 
@@ -250,9 +446,10 @@ def validate_url_ssrf(
     allow_http: bool = False,
     resolve_dns: bool = True,
 ) -> Tuple[bool, str, List[str]]:
-    """Validate an outbound URL against SSRF, metadata IPs, and DNS rebinding traps.
+    """Validate an outbound URL against SSRF, metadata IPs, CGNAT, IPv6-mapped IPs, and DNS rebinding.
 
-    Returns (ok, reason, resolved_ips).
+    Returns (ok, reason, resolved_ips). Callers SHOULD connect directly to resolved_ips[0]
+    via PinnedHTTPConnection / PinnedHTTPSConnection to eliminate DNS TOCTOU races.
     """
     if not isinstance(url, str) or not url or len(url) > 2048:
         return False, "URL must be a non-empty string <= 2048 chars", []
@@ -313,6 +510,65 @@ def validate_url_ssrf(
     if not resolved:
         return False, f"No IP addresses resolved for '{hostname}'", []
     return True, "", resolved
+
+
+class PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that connects directly to a pre-validated IP (prevents DNS-rebinding TOCTOU)."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        pinned_ip: str,
+        timeout: float = 10.0,
+    ) -> None:
+        super().__init__(host, port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that connects to a pre-validated IP while preserving TLS SNI & cert verification."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        pinned_ip: str,
+        timeout: float = 10.0,
+        context: Optional[ssl.SSLContext] = None,
+    ) -> None:
+        ctx = context or ssl.create_default_context()
+        super().__init__(host, port, timeout=timeout, context=ctx)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+
+
+def create_pinned_connection(
+    scheme: str,
+    host: str,
+    port: int,
+    *,
+    pinned_ip: str,
+    timeout: float = 10.0,
+) -> http.client.HTTPConnection:
+    """Create a pinned-IP HTTP or HTTPS connection."""
+    if scheme.lower() == "https":
+        return PinnedHTTPSConnection(
+            host,
+            port,
+            pinned_ip=pinned_ip,
+            timeout=timeout,
+            context=ssl.create_default_context(),
+        )
+    return PinnedHTTPConnection(host, port, pinned_ip=pinned_ip, timeout=timeout)
 
 
 def _escape_auth_param(value: str) -> str:

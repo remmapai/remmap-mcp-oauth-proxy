@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import __version__
-from .auditor import audit_mcp_server
+from .auditor import audit_mcp_server, build_sarif_report
 from .config import check_config_security, generate_starter_config, load_config
 from .server import MCPAuthProxyServer
 
@@ -49,6 +49,13 @@ def _cmd_check_config(args: argparse.Namespace) -> int:
                 indent=2,
             )
         )
+    elif args.format == "sarif":
+        sarif = build_sarif_report(
+            findings=[f.to_dict() for f in findings],
+            target_uri=str(args.config),
+            mode="check-config",
+        )
+        print(json.dumps(sarif, indent=2))
     else:
         if not findings:
             print(f"OK: {args.config} passed all security posture checks (0 findings).")
@@ -73,6 +80,13 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     )
     if args.format == "json":
         print(json.dumps(report, indent=2))
+    elif args.format == "sarif":
+        sarif = build_sarif_report(
+            findings=report["findings"],
+            target_uri=report["target"],
+            mode="audit",
+        )
+        print(json.dumps(sarif, indent=2))
     else:
         s = report["summary"]
         print(f"MCP OAuth 2.1 Audit: {report['target']}")
@@ -133,13 +147,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_check = sub.add_parser("check-config", help="Audit a proxy configuration file for security issues")
     p_check.add_argument("--config", "-c", required=True, help="Path to JSON configuration file")
-    p_check.add_argument("--format", choices=["text", "json"], default="text")
+    p_check.add_argument("--format", choices=["text", "json", "sarif"], default="text")
     p_check.add_argument("--fail-on", choices=["none", "low", "medium", "high", "critical"], default="high")
     p_check.set_defaults(func=_cmd_check_config)
 
     p_audit = sub.add_parser("audit", help="Probe a remote MCP server for OAuth 2.1 & RFC 9728 compliance")
     p_audit.add_argument("url", help="Target MCP endpoint URL (e.g. https://mcp.example.com/mcp)")
-    p_audit.add_argument("--format", choices=["text", "json"], default="text")
+    p_audit.add_argument("--format", choices=["text", "json", "sarif"], default="text")
     p_audit.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds")
     p_audit.add_argument("--allow-loopback", action="store_true", help="Allow auditing local loopback servers")
     p_audit.add_argument("--active-dcr-probe", action="store_true", help="Send a rejected javascript: DCR probe")

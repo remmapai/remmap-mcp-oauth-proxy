@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "remmap-mcp-oauth-proxy"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency self-hosted OAuth 2.1 + PKCE + RFC 8707 + per-tool scope reverse proxy for remote MCP servers, with config security checks and live compliance auditor."
 readme = "README.md"
 license = { text = "MIT" }

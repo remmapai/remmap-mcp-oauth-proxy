@@ -1,14 +1,25 @@
-"""Configuration model, loader, starter generator, and security posture checker."""
+"""Configuration model, loader, starter generator, and 32-rule security posture checker."""
 
 from __future__ import annotations
 
 import json
+import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
-from .security import is_loopback_host, normalize_resource_uri, validate_redirect_uri, validate_resource_uri
+from .security import (
+    b64url_decode,
+    is_loopback_host,
+    normalize_resource_uri,
+    shannon_entropy,
+    validate_redirect_uri,
+    validate_resource_uri,
+)
+
+_WEAK_SECRET_FRAGMENTS = ("changeme", "password", "secret", "example", "test", "default", "123456")
 
 
 @dataclass
@@ -44,6 +55,9 @@ class ExternalIdPConfig:
     jwt_jwks_url: Optional[str] = None
     jwt_jwks: Optional[Dict[str, Any]] = None
     jwt_clock_skew_seconds: int = 30
+    jwt_required_typ: Optional[str] = None
+    jwt_allowed_azp: List[str] = field(default_factory=list)
+    jwt_max_token_bytes: int = 16384
     allow_private_idp: bool = False
 
 
@@ -70,6 +84,11 @@ class PolicyConfig:
     resource_prefix_scopes: Dict[str, List[str]] = field(default_factory=dict)
     prompt_scopes: Dict[str, List[str]] = field(default_factory=dict)
     filter_list_responses: bool = True
+    max_batch_size: int = 50
+    reject_duplicate_json_keys: bool = True
+    tool_poisoning_mode: str = "audit"  # "off" | "audit" | "block"
+    tool_rug_pull_mode: str = "audit"  # "off" | "audit" | "block"
+    tool_rate_limits: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -91,7 +110,11 @@ class ProxyConfig:
     allow_loopback_upstream: bool = True
     allow_private_upstream: bool = False
     upstream_timeout_seconds: float = 30.0
+    request_timeout_seconds: float = 15.0
+    sse_max_duration_seconds: float = 300.0
     max_body_bytes: int = 1_048_576
+    allowed_origins: List[str] = field(default_factory=list)
+    enforce_origin_check: bool = True
     mode: str = "local_as"
     db_path: str = ":memory:"
     audit_log_path: Optional[str] = None
@@ -111,6 +134,8 @@ class ProxyConfig:
     refresh_token_ttl_seconds: int = 86400
     auth_code_ttl_seconds: int = 120
     auto_approve_consent: bool = False
+    allow_form_subject: Optional[bool] = None
+    enable_par: bool = True
     default_subject: str = "user:local"
     consent_password_sha256: Optional[str] = None
     dcr: DCRConfig = field(default_factory=DCRConfig)
@@ -175,6 +200,9 @@ def config_from_dict(data: Dict[str, Any]) -> ProxyConfig:
         jwt_jwks_url=ext_raw.get("jwt_jwks_url"),
         jwt_jwks=ext_raw.get("jwt_jwks"),
         jwt_clock_skew_seconds=int(ext_raw.get("jwt_clock_skew_seconds", 30)),
+        jwt_required_typ=ext_raw.get("jwt_required_typ"),
+        jwt_allowed_azp=list(ext_raw.get("jwt_allowed_azp") or []),
+        jwt_max_token_bytes=int(ext_raw.get("jwt_max_token_bytes", 16384)),
         allow_private_idp=bool(ext_raw.get("allow_private_idp", False)),
     )
 
@@ -190,6 +218,11 @@ def config_from_dict(data: Dict[str, Any]) -> ProxyConfig:
         resource_prefix_scopes=dict(pol_raw.get("resource_prefix_scopes", {})),
         prompt_scopes=dict(pol_raw.get("prompt_scopes", {})),
         filter_list_responses=bool(pol_raw.get("filter_list_responses", True)),
+        max_batch_size=int(pol_raw.get("max_batch_size", default_pol.max_batch_size)),
+        reject_duplicate_json_keys=bool(pol_raw.get("reject_duplicate_json_keys", True)),
+        tool_poisoning_mode=str(pol_raw.get("tool_poisoning_mode", "audit")).lower(),
+        tool_rug_pull_mode=str(pol_raw.get("tool_rug_pull_mode", "audit")).lower(),
+        tool_rate_limits=dict(pol_raw.get("tool_rate_limits", {})),
     )
 
     rl_raw = data.get("rate_limit") or {}
@@ -210,7 +243,11 @@ def config_from_dict(data: Dict[str, Any]) -> ProxyConfig:
         allow_loopback_upstream=bool(data.get("allow_loopback_upstream", True)),
         allow_private_upstream=bool(data.get("allow_private_upstream", False)),
         upstream_timeout_seconds=float(data.get("upstream_timeout_seconds", 30.0)),
+        request_timeout_seconds=float(data.get("request_timeout_seconds", 15.0)),
+        sse_max_duration_seconds=float(data.get("sse_max_duration_seconds", 300.0)),
         max_body_bytes=int(data.get("max_body_bytes", 1_048_576)),
+        allowed_origins=list(data.get("allowed_origins") or []),
+        enforce_origin_check=bool(data.get("enforce_origin_check", True)),
         mode=str(data.get("mode", "local_as")),
         db_path=str(data.get("db_path", ":memory:")),
         audit_log_path=data.get("audit_log_path"),
@@ -233,6 +270,8 @@ def config_from_dict(data: Dict[str, Any]) -> ProxyConfig:
         refresh_token_ttl_seconds=int(data.get("refresh_token_ttl_seconds", 86400)),
         auth_code_ttl_seconds=int(data.get("auth_code_ttl_seconds", 120)),
         auto_approve_consent=bool(data.get("auto_approve_consent", False)),
+        allow_form_subject=data.get("allow_form_subject"),
+        enable_par=bool(data.get("enable_par", True)),
         default_subject=str(data.get("default_subject", "user:local")),
         consent_password_sha256=data.get("consent_password_sha256"),
         dcr=dcr,
@@ -261,7 +300,11 @@ def generate_starter_config() -> Dict[str, Any]:
         "allow_loopback_upstream": True,
         "allow_private_upstream": False,
         "upstream_timeout_seconds": 30.0,
+        "request_timeout_seconds": 15.0,
+        "sse_max_duration_seconds": 300.0,
         "max_body_bytes": 1048576,
+        "enforce_origin_check": True,
+        "allowed_origins": ["https://mcp.example.com"],
         "mode": "local_as",
         "db_path": "/var/lib/remmap-mcp-oauth-proxy/oauth.db",
         "audit_log_path": "/var/log/remmap-mcp-oauth-proxy/audit.jsonl",
@@ -270,6 +313,8 @@ def generate_starter_config() -> Dict[str, Any]:
         "refresh_token_ttl_seconds": 86400,
         "auth_code_ttl_seconds": 120,
         "auto_approve_consent": False,
+        "allow_form_subject": False,
+        "enable_par": True,
         "scopes_supported": [
             "mcp:read",
             "mcp:tools:list",
@@ -291,6 +336,10 @@ def generate_starter_config() -> Dict[str, Any]:
         "policy": {
             "strict_mode": True,
             "filter_list_responses": True,
+            "max_batch_size": 50,
+            "reject_duplicate_json_keys": True,
+            "tool_poisoning_mode": "audit",
+            "tool_rug_pull_mode": "audit",
             "require_scopes_for_sse": ["mcp:read"],
             "method_scopes": {
                 "initialize": ["mcp:read"],
@@ -309,6 +358,9 @@ def generate_starter_config() -> Dict[str, Any]:
             },
             "default_tool_scopes": ["mcp:tools:call"],
             "tool_deny_list": ["shell_exec", "eval_code"],
+            "tool_rate_limits": {
+                "run_migration": {"per_minute": 5, "burst": 2},
+            },
             "resource_prefix_scopes": {
                 "file:///secrets/": ["mcp:admin"],
             },
@@ -342,11 +394,13 @@ class ConfigFinding:
 
 
 def check_config_security(cfg: ProxyConfig) -> List[ConfigFinding]:
-    """Audit a ProxyConfig for security misconfigurations."""
+    """Audit a ProxyConfig against 32 security posture rules (CFG001-CFG032)."""
     findings: List[ConfigFinding] = []
 
     pub = urlsplit(cfg.public_url)
-    if pub.scheme.lower() != "https" and not is_loopback_host(pub.hostname):
+    pub_loopback = is_loopback_host(pub.hostname)
+
+    if pub.scheme.lower() != "https" and not pub_loopback:
         findings.append(
             ConfigFinding(
                 "CFG001",
@@ -422,7 +476,7 @@ def check_config_security(cfg: ProxyConfig) -> List[ConfigFinding]:
                 )
             )
 
-    if cfg.mode == "local_as" and cfg.auto_approve_consent and not is_loopback_host(pub.hostname):
+    if cfg.mode == "local_as" and cfg.auto_approve_consent and not pub_loopback:
         findings.append(
             ConfigFinding(
                 "CFG008",
@@ -515,15 +569,53 @@ def check_config_security(cfg: ProxyConfig) -> List[ConfigFinding]:
                     "Remove 'none' from jwt_allowed_algs.",
                 )
             )
-        if ext.jwt_hs256_secret is not None and len(ext.jwt_hs256_secret) < 32:
-            findings.append(
-                ConfigFinding(
-                    "CFG017",
-                    "HIGH",
-                    "external_idp.jwt_hs256_secret is shorter than 32 characters (weak HMAC key).",
-                    "Use at least 32 random bytes (256 bits) for HS256 secrets.",
+        if ext.jwt_hs256_secret is not None:
+            if len(ext.jwt_hs256_secret) < 32:
+                findings.append(
+                    ConfigFinding(
+                        "CFG017",
+                        "HIGH",
+                        "external_idp.jwt_hs256_secret is shorter than 32 characters (weak HMAC key).",
+                        "Use at least 32 random bytes (256 bits) for HS256 secrets.",
+                    )
                 )
-            )
+            sec_lower = ext.jwt_hs256_secret.lower()
+            if shannon_entropy(ext.jwt_hs256_secret) < 3.5 or any(w in sec_lower for w in _WEAK_SECRET_FRAGMENTS):
+                findings.append(
+                    ConfigFinding(
+                        "CFG025",
+                        "HIGH",
+                        "external_idp.jwt_hs256_secret has low entropy or contains a placeholder word.",
+                        "Generate a cryptographically random 32+ byte secret (e.g. openssl rand -base64 48).",
+                    )
+                )
+        if ext.jwt_jwks_url:
+            ju = urlsplit(ext.jwt_jwks_url)
+            if ju.scheme.lower() != "https" and not is_loopback_host(ju.hostname):
+                findings.append(
+                    ConfigFinding(
+                        "CFG030",
+                        "CRITICAL",
+                        f"external_idp.jwt_jwks_url '{ext.jwt_jwks_url}' uses plain HTTP.",
+                        "Fetch JWKS over HTTPS only.",
+                    )
+                )
+        if ext.jwt_jwks and isinstance(ext.jwt_jwks.get("keys"), list):
+            for jwk in ext.jwt_jwks["keys"]:
+                if isinstance(jwk, dict) and jwk.get("kty") == "RSA" and isinstance(jwk.get("n"), str):
+                    try:
+                        n_bits = int.from_bytes(b64url_decode(jwk["n"]), "big").bit_length()
+                        if n_bits < 2048:
+                            findings.append(
+                                ConfigFinding(
+                                    "CFG031",
+                                    "HIGH",
+                                    f"Inline JWKS RSA key (kid={jwk.get('kid', 'unknown')}) is only {n_bits} bits (< 2048).",
+                                    "Rotate to at least 2048-bit RSA keys.",
+                                )
+                            )
+                    except Exception:
+                        pass
     elif cfg.mode != "local_as":
         findings.append(
             ConfigFinding(
@@ -541,6 +633,142 @@ def check_config_security(cfg: ProxyConfig) -> List[ConfigFinding]:
                 "LOW",
                 "audit_log_path is not configured; SIEM JSONL audit trail will not be persisted.",
                 "Set audit_log_path to a writable JSONL file or '-' for stderr.",
+            )
+        )
+
+    # CFG020: Origin header DNS-rebinding guard
+    if not cfg.enforce_origin_check:
+        findings.append(
+            ConfigFinding(
+                "CFG020",
+                "HIGH",
+                "enforce_origin_check is disabled; MCP endpoint is vulnerable to browser DNS-rebinding attacks.",
+                "Set enforce_origin_check: true and configure allowed_origins explicitly.",
+            )
+        )
+
+    # CFG021: Wildcard or null in allowed_origins
+    if any(o.strip().lower() in ("*", "null") for o in cfg.allowed_origins):
+        findings.append(
+            ConfigFinding(
+                "CFG021",
+                "HIGH",
+                "allowed_origins contains '*' or 'null', defeating DNS-rebinding and CORS protections.",
+                "List explicit HTTPS origins in allowed_origins.",
+            )
+        )
+
+    # CFG022: SQLite persistence & file permissions
+    if cfg.mode == "local_as":
+        if cfg.db_path == ":memory:" and not pub_loopback:
+            findings.append(
+                ConfigFinding(
+                    "CFG022",
+                    "MEDIUM",
+                    "db_path is ':memory:' on a non-loopback public_url; revocations and client registrations are lost on restart.",
+                    "Use a persistent SQLite file path with 0600 permissions.",
+                )
+            )
+        elif cfg.db_path != ":memory:":
+            p = Path(cfg.db_path)
+            if p.exists():
+                try:
+                    mode = os.stat(p).st_mode
+                    if stat.S_IMODE(mode) & 0o077:
+                        findings.append(
+                            ConfigFinding(
+                                "CFG022",
+                                "HIGH",
+                                f"SQLite database '{cfg.db_path}' has overly permissive mode {oct(stat.S_IMODE(mode))}.",
+                                "Restrict database file permissions to 0600 (owner read/write only).",
+                            )
+                        )
+                except OSError:
+                    pass
+
+    # CFG023: Refresh token TTL
+    if cfg.refresh_token_ttl_seconds > 2_592_000:
+        findings.append(
+            ConfigFinding(
+                "CFG023",
+                "MEDIUM",
+                f"refresh_token_ttl_seconds ({cfg.refresh_token_ttl_seconds}s) exceeds 30 days.",
+                "Limit refresh_token_ttl_seconds to <= 30 days (e.g. 86400-604800s).",
+            )
+        )
+
+    # CFG024: Open DCR without Initial Access Token on public host
+    if cfg.mode == "local_as" and cfg.dcr.enabled and not cfg.dcr.require_initial_access_token and not pub_loopback:
+        findings.append(
+            ConfigFinding(
+                "CFG024",
+                "LOW",
+                "Open DCR is enabled on a non-loopback host without require_initial_access_token.",
+                "For private deployments, enable dcr.require_initial_access_token or disable DCR and use static_clients.",
+            )
+        )
+
+    # CFG026: JSON-RPC batch size DoS cap
+    if cfg.policy.max_batch_size <= 0 or cfg.policy.max_batch_size > 200:
+        findings.append(
+            ConfigFinding(
+                "CFG026",
+                "MEDIUM",
+                f"policy.max_batch_size ({cfg.policy.max_batch_size}) is invalid or > 200 (JSON-RPC batch DoS risk).",
+                "Set policy.max_batch_size between 1 and 100.",
+            )
+        )
+
+    # CFG027: Empty tool_deny_list advisory
+    if not cfg.policy.tool_deny_list:
+        findings.append(
+            ConfigFinding(
+                "CFG027",
+                "LOW",
+                "policy.tool_deny_list is empty; consider explicitly denying high-risk tools.",
+                "Add dangerous tool names (e.g. shell_exec, eval_code) to policy.tool_deny_list.",
+            )
+        )
+
+    # CFG028: Consent form subject spoofing
+    if cfg.allow_form_subject is True and not pub_loopback:
+        findings.append(
+            ConfigFinding(
+                "CFG028",
+                "CRITICAL",
+                "allow_form_subject is enabled on a non-loopback host (identity/subject spoofing risk).",
+                "Set allow_form_subject: false so clients cannot spoof arbitrary subjects in consent POSTs.",
+            )
+        )
+
+    # CFG029: Request & SSE timeouts (Slowloris / resource exhaustion)
+    if cfg.request_timeout_seconds <= 0 or cfg.request_timeout_seconds > 120:
+        findings.append(
+            ConfigFinding(
+                "CFG029",
+                "MEDIUM",
+                f"request_timeout_seconds ({cfg.request_timeout_seconds}s) is missing or > 120s (Slowloris risk).",
+                "Set request_timeout_seconds between 5 and 60.",
+            )
+        )
+    if cfg.sse_max_duration_seconds <= 0 or cfg.sse_max_duration_seconds > 3600:
+        findings.append(
+            ConfigFinding(
+                "CFG029",
+                "LOW",
+                f"sse_max_duration_seconds ({cfg.sse_max_duration_seconds}s) is invalid or > 3600s.",
+                "Bound SSE stream duration (e.g. 60-600s).",
+            )
+        )
+
+    # CFG032: Duplicate JSON key rejection & tool poisoning guard
+    if not cfg.policy.reject_duplicate_json_keys:
+        findings.append(
+            ConfigFinding(
+                "CFG032",
+                "HIGH",
+                "policy.reject_duplicate_json_keys is false; duplicate JSON keys can bypass policy checks.",
+                "Set policy.reject_duplicate_json_keys: true.",
             )
         )
 

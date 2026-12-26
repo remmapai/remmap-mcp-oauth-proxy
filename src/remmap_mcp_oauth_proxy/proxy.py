@@ -1,14 +1,14 @@
-"""Hardened reverse proxy to the upstream MCP server with SSRF guard and header sanitization."""
+"""Hardened reverse proxy to the upstream MCP server with pinned-IP SSRF guard, header sanitization, and streaming SSE."""
 
 from __future__ import annotations
 
 import http.client
-import ssl
-from typing import Dict, List, Optional, Tuple
+import time
+from typing import Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from .config import ProxyConfig
-from .security import validate_url_ssrf
+from .security import create_pinned_connection, validate_url_ssrf
 
 _HOP_BY_HOP_HEADERS = {
     "connection",
@@ -28,6 +28,12 @@ _STRIPPED_CLIENT_HEADERS = {
     "host",
     "forwarded",
     "x-real-ip",
+    "client-ip",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-custom-ip-authorization",
     "content-length",
 }
 
@@ -40,7 +46,7 @@ class UpstreamProxyError(Exception):
 
 
 class UpstreamProxy:
-    """Forwards verified MCP requests to the configured upstream server safely."""
+    """Forwards verified MCP requests to the configured upstream server safely with pinned-IP SSRF defense."""
 
     def __init__(self, cfg: ProxyConfig) -> None:
         self.cfg = cfg
@@ -87,7 +93,6 @@ class UpstreamProxy:
                 continue
             if kl.startswith("x-forwarded-") or kl.startswith("x-mcp-"):
                 continue
-            # Strip CR/LF to prevent header injection
             safe_v = v.replace("\r", "").replace("\n", "")
             cleaned[k] = safe_v
 
@@ -96,7 +101,7 @@ class UpstreamProxy:
             cleaned[k] = v.replace("\r", "").replace("\n", "")
         return cleaned
 
-    def forward(
+    def _open_pinned_upstream(
         self,
         *,
         method: str,
@@ -104,17 +109,16 @@ class UpstreamProxy:
         incoming_headers: Dict[str, str],
         body: bytes,
         identity_headers: Dict[str, str],
-    ) -> Tuple[int, List[Tuple[str, str]], bytes]:
-        """Forward request to upstream without following redirects."""
-        # Re-validate upstream URL against DNS rebinding on each request when non-IP
-        ok, reason, _ = validate_url_ssrf(
+    ) -> Tuple[http.client.HTTPConnection, http.client.HTTPResponse, List[Tuple[str, str]]]:
+        """Resolve DNS once, validate every IP against SSRF, and connect directly to the pinned IP."""
+        ok, reason, resolved_ips = validate_url_ssrf(
             self.cfg.upstream_url,
             allow_loopback=self.cfg.allow_loopback_upstream,
             allow_private=self.cfg.allow_private_upstream,
             allow_http=self.cfg.allow_loopback_upstream or self.cfg.allow_private_upstream,
             resolve_dns=True,
         )
-        if not ok:
+        if not ok or not resolved_ips:
             raise UpstreamProxyError(502, f"Upstream SSRF check failed: {reason}")
 
         target_path = self._base_path
@@ -125,34 +129,24 @@ class UpstreamProxy:
         if body:
             out_headers["Content-Length"] = str(len(body))
 
-        conn: http.client.HTTPConnection
-        if self._scheme == "https":
-            ctx = ssl.create_default_context()
-            conn = http.client.HTTPSConnection(
-                self._host,
-                self._port,
-                timeout=self.cfg.upstream_timeout_seconds,
-                context=ctx,
-            )
-        else:
-            conn = http.client.HTTPConnection(
-                self._host,
-                self._port,
-                timeout=self.cfg.upstream_timeout_seconds,
-            )
-
+        conn = create_pinned_connection(
+            self._scheme,
+            self._host,
+            self._port,
+            pinned_ip=resolved_ips[0],
+            timeout=self.cfg.upstream_timeout_seconds,
+        )
         try:
             conn.request(method, target_path, body=body if body else None, headers=out_headers)
             resp = conn.getresponse()
 
-            # Block upstream redirects to prevent redirect-based SSRF / token leakage
             if 300 <= resp.status < 400:
                 loc = resp.getheader("Location") or ""
-                raise UpstreamProxyError(502, f"Upstream redirect blocked by SSRF guard (status {resp.status}, location={loc[:80]})")
-
-            data = resp.read(self._max_response_bytes + 1)
-            if len(data) > self._max_response_bytes:
-                raise UpstreamProxyError(502, "Upstream response exceeded maximum allowed size")
+                conn.close()
+                raise UpstreamProxyError(
+                    502,
+                    f"Upstream redirect blocked by SSRF guard (status {resp.status}, location={loc[:80]})",
+                )
 
             resp_headers: List[Tuple[str, str]] = []
             for k, v in resp.getheaders():
@@ -160,10 +154,102 @@ class UpstreamProxy:
                 if kl in _HOP_BY_HOP_HEADERS or kl in ("content-length", "server", "date"):
                     continue
                 resp_headers.append((k, v))
+            return conn, resp, resp_headers
+        except UpstreamProxyError:
+            raise
+        except Exception as exc:
+            conn.close()
+            raise UpstreamProxyError(502, f"Upstream connection failed: {exc}") from exc
+
+    def forward(
+        self,
+        *,
+        method: str,
+        query_string: str,
+        incoming_headers: Dict[str, str],
+        body: bytes,
+        identity_headers: Dict[str, str],
+    ) -> Tuple[int, List[Tuple[str, str]], bytes]:
+        """Forward a buffered request to upstream without following redirects."""
+        conn, resp, resp_headers = self._open_pinned_upstream(
+            method=method,
+            query_string=query_string,
+            incoming_headers=incoming_headers,
+            body=body,
+            identity_headers=identity_headers,
+        )
+        try:
+            data = resp.read(self._max_response_bytes + 1)
+            if len(data) > self._max_response_bytes:
+                raise UpstreamProxyError(502, "Upstream response exceeded maximum allowed size")
             return resp.status, resp_headers, data
         except UpstreamProxyError:
             raise
         except Exception as exc:
-            raise UpstreamProxyError(502, f"Upstream connection failed: {exc}") from exc
+            raise UpstreamProxyError(502, f"Upstream read failed: {exc}") from exc
+        finally:
+            conn.close()
+
+    def forward_or_stream(
+        self,
+        *,
+        method: str,
+        query_string: str,
+        incoming_headers: Dict[str, str],
+        body: bytes,
+        identity_headers: Dict[str, str],
+    ) -> Tuple[int, List[Tuple[str, str]], Optional[bytes], Optional[Iterator[bytes]]]:
+        """Forward request to upstream; stream incrementally if upstream returns text/event-stream.
+
+        Returns (status, headers, buffered_body, sse_event_iterator).
+        Exactly one of buffered_body or sse_event_iterator is non-None.
+        """
+        conn, resp, resp_headers = self._open_pinned_upstream(
+            method=method,
+            query_string=query_string,
+            incoming_headers=incoming_headers,
+            body=body,
+            identity_headers=identity_headers,
+        )
+        content_type = ""
+        for k, v in resp_headers:
+            if k.lower() == "content-type":
+                content_type = v.lower()
+                break
+
+        if "text/event-stream" in content_type and resp.status == 200:
+            max_duration = float(self.cfg.sse_max_duration_seconds)
+            max_bytes = self._max_response_bytes
+
+            def _sse_iter() -> Iterator[bytes]:
+                deadline = time.monotonic() + max_duration
+                total_bytes = 0
+                event_buf: List[bytes] = []
+                try:
+                    while time.monotonic() < deadline and total_bytes < max_bytes:
+                        line = resp.readline(65536)
+                        if not line:
+                            if event_buf:
+                                yield b"".join(event_buf)
+                            break
+                        total_bytes += len(line)
+                        event_buf.append(line)
+                        if line in (b"\n", b"\r\n"):
+                            yield b"".join(event_buf)
+                            event_buf.clear()
+                finally:
+                    conn.close()
+
+            return resp.status, resp_headers, None, _sse_iter()
+
+        try:
+            data = resp.read(self._max_response_bytes + 1)
+            if len(data) > self._max_response_bytes:
+                raise UpstreamProxyError(502, "Upstream response exceeded maximum allowed size")
+            return resp.status, resp_headers, data, None
+        except UpstreamProxyError:
+            raise
+        except Exception as exc:
+            raise UpstreamProxyError(502, f"Upstream read failed: {exc}") from exc
         finally:
             conn.close()

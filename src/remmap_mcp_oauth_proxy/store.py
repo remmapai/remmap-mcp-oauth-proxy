@@ -1,8 +1,9 @@
-"""SQLite-backed OAuth 2.1 store with SHA-256 hashed tokens, single-use codes, and family-wide replay revocation."""
+"""SQLite-backed OAuth 2.1 store with SHA-256 hashed tokens, atomic single-use codes, PAR, and replay revocation."""
 
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -40,23 +41,33 @@ class TokenRecord:
 
 
 class OAuthStore:
-    """Thread-safe SQLite store for OAuth 2.1 clients, codes, tokens, and CSRF nonces.
+    """Thread-safe SQLite store for OAuth 2.1 clients, codes, tokens, PAR requests, and CSRF nonces.
 
     Never stores plaintext access tokens, refresh tokens, auth codes, or client secrets.
+    Uses WAL mode, busy_timeout, and atomic single-use UPDATE ... WHERE used_at IS NULL
+    with rowcount == 1 checks to prevent concurrency race conditions on code/token replay.
     """
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self._db_path = db_path
         if db_path != ":memory:":
-            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+            p = Path(db_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(db_path, timeout=10.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000")
             if db_path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._init_schema()
+        if db_path != ":memory:":
+            try:
+                os.chmod(db_path, 0o600)
+            except OSError:
+                pass
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -105,6 +116,14 @@ class OAuthStore:
 
             CREATE TABLE IF NOT EXISTS csrf_nonces (
                 nonce_hash TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                used_at REAL
+            );
+
+            CREATE TABLE IF NOT EXISTS par_requests (
+                request_uri_hash TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
                 expires_at REAL NOT NULL,
                 used_at REAL
@@ -239,12 +258,56 @@ class OAuthStore:
         h = sha256_hex(nonce)
         now = time.time()
         with self._lock:
-            row = self._conn.execute("SELECT * FROM csrf_nonces WHERE nonce_hash = ?", (h,)).fetchone()
-            if not row or row["used_at"] is not None or float(row["expires_at"]) < now:
+            cur = self._conn.execute(
+                "UPDATE csrf_nonces SET used_at = ? WHERE nonce_hash = ? AND used_at IS NULL AND expires_at >= ?",
+                (now, h, now),
+            )
+            if cur.rowcount != 1:
+                self._conn.commit()
                 return None
-            self._conn.execute("UPDATE csrf_nonces SET used_at = ? WHERE nonce_hash = ?", (now, h))
+            row = self._conn.execute("SELECT payload_json FROM csrf_nonces WHERE nonce_hash = ?", (h,)).fetchone()
             self._conn.commit()
-            return json.loads(row["payload_json"])
+            return json.loads(row["payload_json"]) if row else None
+
+    # ---- RFC 9126 Pushed Authorization Requests (PAR) ----
+
+    def create_par_request(self, client_id: str, payload: dict, ttl_seconds: int = 60) -> str:
+        request_uri = f"urn:ietf:params:oauth:request_uri:{generate_secret(24)}"
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO par_requests (request_uri_hash, client_id, payload_json, expires_at, used_at)
+                VALUES (?, ?, ?, ?, NULL)
+                """,
+                (sha256_hex(request_uri), client_id, json.dumps(payload), now + ttl_seconds),
+            )
+            self._conn.commit()
+        return request_uri
+
+    def consume_par_request(self, request_uri: str, client_id: str) -> Optional[dict]:
+        if not request_uri or not client_id:
+            return None
+        h = sha256_hex(request_uri)
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE par_requests
+                SET used_at = ?
+                WHERE request_uri_hash = ? AND client_id = ? AND used_at IS NULL AND expires_at >= ?
+                """,
+                (now, h, client_id, now),
+            )
+            if cur.rowcount != 1:
+                self._conn.commit()
+                return None
+            row = self._conn.execute(
+                "SELECT payload_json FROM par_requests WHERE request_uri_hash = ?",
+                (h,),
+            ).fetchone()
+            self._conn.commit()
+            return json.loads(row["payload_json"]) if row else None
 
     # ---- Auth Codes ----
 
@@ -291,14 +354,19 @@ class OAuthStore:
             row = self._conn.execute("SELECT * FROM auth_codes WHERE code_hash = ?", (h,)).fetchone()
         return dict(row) if row else None
 
-    def mark_auth_code_used_and_issue_tokens(
+    def exchange_auth_code_atomic(
         self,
         *,
         code: str,
         access_ttl: int,
         refresh_ttl: int,
-    ) -> Tuple[str, str, str, str]:
-        """Atomically mark code used and mint (access_token, refresh_token, family_id, access_token_id)."""
+    ) -> Tuple[str, Optional[dict]]:
+        """Atomically consume a single-use auth code and mint tokens.
+
+        Returns ("ok", data) on first consumption, or ("replay", data) if another
+        concurrent request already consumed the code (revoking the issued token family!),
+        or ("not_found", None).
+        """
         h = sha256_hex(code)
         now = time.time()
         family_id = f"fam_{generate_secret(12)}"
@@ -310,11 +378,30 @@ class OAuthStore:
         with self._lock:
             row = self._conn.execute("SELECT * FROM auth_codes WHERE code_hash = ?", (h,)).fetchone()
             if not row:
-                raise ValueError("auth_code not found")
-            self._conn.execute(
-                "UPDATE auth_codes SET used_at = ?, token_family_id = ? WHERE code_hash = ?",
+                return "not_found", None
+
+            # Atomic single-use CAS: only one caller can ever match used_at IS NULL
+            cur = self._conn.execute(
+                "UPDATE auth_codes SET used_at = ?, token_family_id = ? WHERE code_hash = ? AND used_at IS NULL",
                 (now, family_id, h),
             )
+            if cur.rowcount != 1:
+                # Replay / concurrent race detected: revoke the family that won the race!
+                existing = self._conn.execute(
+                    "SELECT token_family_id, subject FROM auth_codes WHERE code_hash = ?",
+                    (h,),
+                ).fetchone()
+                existing_fam = existing["token_family_id"] if existing else None
+                revoked = 0
+                if existing_fam:
+                    revoked = self.revoke_family(existing_fam)
+                self._conn.commit()
+                return "replay", {
+                    "token_family_id": existing_fam,
+                    "subject": existing["subject"] if existing else row["subject"],
+                    "revoked_tokens": revoked,
+                }
+
             self._insert_token_locked(
                 token=access_token,
                 token_id=access_id,
@@ -340,7 +427,29 @@ class OAuthStore:
                 expires_at=now + refresh_ttl,
             )
             self._conn.commit()
-        return access_token, refresh_token, family_id, access_id
+        return "ok", {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "family_id": family_id,
+            "access_id": access_id,
+        }
+
+    def mark_auth_code_used_and_issue_tokens(
+        self,
+        *,
+        code: str,
+        access_ttl: int,
+        refresh_ttl: int,
+    ) -> Tuple[str, str, str, str]:
+        """Backwards-compatible atomic wrapper returning (access_token, refresh_token, family_id, access_id)."""
+        status, data = self.exchange_auth_code_atomic(
+            code=code,
+            access_ttl=access_ttl,
+            refresh_ttl=refresh_ttl,
+        )
+        if status == "ok" and data is not None:
+            return data["access_token"], data["refresh_token"], data["family_id"], data["access_id"]
+        raise ValueError(f"auth_code exchange failed: {status}")
 
     def _insert_token_locked(
         self,
@@ -400,7 +509,7 @@ class OAuthStore:
         access_ttl: int,
         refresh_ttl: int,
     ) -> Tuple[str, Optional[dict]]:
-        """Rotate refresh token.
+        """Atomically rotate refresh token with replay detection and strict scope/resource binding.
 
         Returns (status, data) where status is one of:
         - "ok": data has access_token, refresh_token, scope, resource, family_id, token_id
@@ -438,19 +547,35 @@ class OAuthStore:
                 return "resource_mismatch", {"family_id": family_id, "client_id": row["client_id"]}
 
             granted_scopes = [s for s in row["scope"].split() if s]
-            if requested_scopes:
-                if not set(requested_scopes).issubset(set(granted_scopes)):
+            if requested_scopes is not None:
+                # Deduplicate preserving order; refreshed token must NEVER widen scopes
+                norm_req = list(dict.fromkeys(s.strip() for s in requested_scopes if s.strip()))
+                if not norm_req or not set(norm_req).issubset(set(granted_scopes)):
                     return "invalid_scope", {"family_id": family_id, "client_id": row["client_id"]}
-                final_scopes = list(requested_scopes)
+                final_scopes = norm_req
             else:
                 final_scopes = granted_scopes
+
+            # Atomic single-use CAS on refresh token rotation
+            cur = self._conn.execute(
+                "UPDATE tokens SET rotated_at = ? WHERE token_hash = ? AND rotated_at IS NULL AND revoked_at IS NULL",
+                (now, h),
+            )
+            if cur.rowcount != 1:
+                revoked_count = self.revoke_family(family_id)
+                self._conn.commit()
+                return "replay", {
+                    "family_id": family_id,
+                    "client_id": row["client_id"],
+                    "subject": row["subject"],
+                    "revoked_count": revoked_count,
+                }
 
             new_access = f"mcp_at_{generate_secret(32)}"
             new_refresh = f"mcp_rt_{generate_secret(32)}"
             new_access_id = token_fingerprint(new_access)
             new_refresh_id = token_fingerprint(new_refresh)
 
-            self._conn.execute("UPDATE tokens SET rotated_at = ? WHERE token_hash = ?", (now, h))
             self._insert_token_locked(
                 token=new_access,
                 token_id=new_access_id,
